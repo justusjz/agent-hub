@@ -1,0 +1,304 @@
+//! agent-hub: a tree of agents, the messages between them, and one container each.
+
+mod agent;
+mod config;
+mod db;
+mod docker;
+mod tools;
+mod web;
+
+use agent::Outcome;
+use anyhow::{Context, Result};
+use config::Config;
+use db::{Agent, Db, From, Message, now, today};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{sync::Notify, task::AbortHandle, time::sleep};
+
+const ROOT_BRIEF: &str = "You are the human's assistant and the head of all other agents. Understand what the human \
+    wants, get it done, mostly by delegating to children, and keep the human informed about what matters.";
+
+/// A run that fails this many times in a row stops the agent.
+const MAX_FAILURES: i64 = 3;
+
+pub struct Hub {
+    cfg: Config,
+    db: Db,
+    api: anthropic::Client,
+    http: reqwest::Client,
+    /// Something changed that may allow an agent to run or a message to be sent.
+    wake: Notify,
+    outbox: Notify,
+    running: Mutex<HashMap<i64, AbortHandle>>,
+    docker_lock: tokio::sync::Mutex<()>,
+    api_down: AtomicBool,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cfg = Config::from_env()?;
+    std::fs::create_dir_all(cfg.data_dir.join("agents"))?;
+    let db = Db::open(&cfg.data_dir.join("hub.db"))?;
+    db.recover()?;
+    if db.root()?.is_none() {
+        db.create_agent(None, "root", ROOT_BRIEF, cfg.root_budget)?;
+    }
+    let hub = Arc::new(Hub {
+        db,
+        api: anthropic::Client::from_env().context("ANTHROPIC_API_KEY")?,
+        http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
+        wake: Notify::new(),
+        outbox: Notify::new(),
+        running: Default::default(),
+        docker_lock: Default::default(),
+        api_down: false.into(),
+        cfg,
+    });
+    // Agents may have services and cron jobs, so all containers run even if no agent is awake.
+    for a in hub.db.agents()? {
+        if let Err(e) = docker::ensure(&hub, &a).await {
+            eprintln!("container of agent {}: {e:#}", a.id);
+        }
+    }
+    tokio::spawn(hub.clone().schedule());
+    tokio::spawn(hub.clone().send_outbox());
+
+    let listener = tokio::net::TcpListener::bind(&hub.cfg.listen).await?;
+    eprintln!("listening on {}", hub.cfg.listen);
+    axum::serve(listener, web::router(hub)).await?;
+    Ok(())
+}
+
+impl Hub {
+    /// The only way to wake an agent.
+    fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
+        // Its parent (or the human) can start a stopped agent, a webhook cannot.
+        let from_above = match (&from, to) {
+            (From::Human, _) => true,
+            (From::Agent(id), Some(to)) => self.db.agent(to)?.parent_id == Some(*id),
+            _ => false,
+        };
+        let id = self.db.post(from, to, body, refs)?;
+        match to {
+            Some(to) => {
+                if from_above {
+                    self.db.activate(to)?;
+                }
+                self.wake.notify_one();
+            }
+            None => self.outbox.notify_one(),
+        }
+        Ok(id)
+    }
+
+    /// Starts a run for every agent that has something to do.
+    async fn schedule(self: Arc<Self>) {
+        loop {
+            match self.db.runnable() {
+                Ok(agents) => {
+                    for a in agents {
+                        let running = self.running.lock().unwrap().len();
+                        // The root agent never waits, so that the human gets an answer.
+                        let may_run = !self.is_running(a.id) && (a.parent_id.is_none() || running < self.cfg.max_runs);
+                        if may_run && let Err(e) = self.clone().start(a) {
+                            eprintln!("starting a run: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => eprintln!("scheduler: {e:#}"),
+            }
+            tokio::select! { _ = self.wake.notified() => {}, _ = sleep(Duration::from_secs(5)) => {} }
+        }
+    }
+
+    fn start(self: Arc<Self>, a: Agent) -> Result<()> {
+        let run = self.db.begin_run(a.id)?;
+        let task = tokio::spawn(agent::run(self.clone(), a.clone(), run));
+        self.running.lock().unwrap().insert(a.id, task.abort_handle());
+        tokio::spawn(async move {
+            let result = match task.await {
+                Ok(result) => Some(result),
+                Err(e) if e.is_cancelled() => None,
+                Err(e) => Some(Err(anyhow::anyhow!("the hub crashed: {e}"))),
+            };
+            if let Err(e) = self.finish(&a, run, result).await {
+                eprintln!("ending run {run}: {e:#}");
+            }
+            self.running.lock().unwrap().remove(&a.id);
+            self.wake.notify_one();
+        });
+        Ok(())
+    }
+
+    /// Decides what happens after a run. `None` means it was aborted.
+    async fn finish(&self, a: &Agent, run: i64, result: Option<Result<Outcome>>) -> Result<()> {
+        let Some(result) = result else {
+            return self.db.end_run(run, "stopped");
+        };
+        let path = self.db.path(a.id)?.join("/");
+        match result {
+            Ok(Outcome::Done) => {
+                self.db.end_run(run, "done")?;
+                self.db.reset_failures(a.id)?;
+                self.api_down.store(false, Ordering::Relaxed);
+            }
+            Ok(Outcome::ContextFull) => {
+                self.db.end_run(run, "context full, continuing in a new run")?;
+                self.db.retry(a.id, now(), 0)?;
+            }
+            Ok(Outcome::OverBudget(who)) => {
+                self.db.end_run(run, "daily budget used up")?;
+                self.db.retry(a.id, today() + 86400, a.failures)?;
+                if self.db.claim_budget_notice(who.id)? {
+                    let how = if who.parent_id.is_some() { "with set_budget" } else { "in the web UI" };
+                    let text = format!(
+                        "{:?} has used up its daily budget of ${:.2}. It and its children pause until 00:00 UTC, unless \
+                         you raise the budget {how}.",
+                        self.db.path(who.id)?.join("/"),
+                        who.budget
+                    );
+                    self.post(From::Hub, who.parent_id, &text, &[])?;
+                }
+            }
+            Ok(Outcome::ApiDown(e)) => {
+                self.db.end_run(run, &format!("model API not available: {e}"))?;
+                self.db.retry(a.id, now() + 300, a.failures)?;
+                if !self.api_down.swap(true, Ordering::Relaxed) {
+                    let text = format!("The model API does not work: {e}\nAll agents keep trying every 5 minutes.");
+                    self.post(From::Hub, None, &text, &[])?;
+                }
+            }
+            Err(e) => {
+                self.db.end_run(run, &format!("failed: {e:#}"))?;
+                let failures = a.failures + 1;
+                self.db.retry(a.id, now() + self.cfg.retry_seconds * failures * failures, failures)?;
+                if failures >= MAX_FAILURES {
+                    self.db.stop(a.id)?;
+                    let text = format!(
+                        "I stopped {path:?} after {failures} failed runs in a row. The last error: {e:#}\n\
+                         Post it a message to start it again."
+                    );
+                    self.post(From::Hub, a.parent_id, &text, &[])?;
+                }
+            }
+        }
+        self.commit(a).await;
+        Ok(())
+    }
+
+    /// Keeps a history of the agent's notes. Runs in the container, because git executes hooks
+    /// and settings from the repository, which belongs to the agent.
+    async fn commit(&self, a: &Agent) {
+        let script = "export GIT_DIR=~/.history GIT_WORK_TREE=~
+            [ -d $GIT_DIR ] || git init -q
+            for f in MEMORY.md notes scripts; do [ -e $f ] && git add -A -- $f; done
+            git diff --cached --quiet || git -c user.name=hub -c user.email=hub@localhost commit -qm run";
+        match docker::bash(self, a, script, 60).await {
+            Ok((_, 0)) => {}
+            Ok((out, code)) => eprintln!("committing notes of agent {}: exit code {code}: {out}", a.id),
+            Err(e) => eprintln!("committing notes of agent {}: {e:#}", a.id),
+        }
+    }
+
+    fn is_running(&self, id: i64) -> bool {
+        self.running.lock().unwrap().contains_key(&id)
+    }
+
+    fn abort(&self, id: i64) {
+        if let Some(task) = self.running.lock().unwrap().get(&id) {
+            task.abort();
+        }
+    }
+
+    async fn destroy(&self, a: &Agent) -> Result<()> {
+        let all = self.db.subtree(a.id)?;
+        let dir = docker::dir(self, a.id)?;
+        self.db.destroy(a.id)?;
+        for a in &all {
+            self.abort(a.id);
+        }
+        docker::remove(self, &all, dir).await
+    }
+
+    /// Sends messages for the human to ntfy, or those for a parent hub to its webhook.
+    async fn send_outbox(self: Arc<Self>) {
+        loop {
+            let result = async {
+                for m in self.db.outbox()? {
+                    self.send(&m).await?;
+                    self.db.sent(m.id)?;
+                }
+                anyhow::Ok(())
+            };
+            if let Err(e) = result.await {
+                eprintln!("sending messages out: {e:#}");
+            }
+            tokio::select! { _ = self.outbox.notified() => {}, _ = sleep(Duration::from_secs(30)) => {} }
+        }
+    }
+
+    async fn send(&self, m: &Message) -> Result<()> {
+        let request = if let Some(url) = &self.cfg.parent_url {
+            let refs = m.refs.iter().map(|r| format!(" re #{r}")).collect::<String>();
+            self.http.post(url).body(format!("[#{}{refs}]\n{}", m.id, m.body))
+        } else if let Some(n) = &self.cfg.ntfy {
+            let mut text: String = m.body.chars().take(1000).collect();
+            if text.len() < m.body.len() {
+                text += " ...";
+            }
+            let from = m.via.as_deref().unwrap_or("root");
+            self.http.post(&n.url).basic_auth(&n.user, Some(&n.password)).json(&serde_json::json!({
+                "topic": n.topic,
+                "title": format!("#{} from {from}", m.id),
+                "message": text,
+                "click": format!("{}/#m{}", self.cfg.public_url, m.id),
+            }))
+        } else {
+            return Ok(());
+        };
+        request.send().await?.error_for_status()?;
+        Ok(())
+    }
+
+    /// A message as an agent sees it.
+    fn render(&self, me: &Agent, m: &Message) -> Result<String> {
+        let name = |id: Option<i64>, via: Option<&str>| -> Result<String> {
+            Ok(match (id, via) {
+                (Some(id), _) if id == me.id => "you".into(),
+                (Some(id), _) if Some(id) == me.parent_id => "parent".into(),
+                (Some(id), _) => self.db.agent(id)?.name,
+                (None, None | Some("human")) => "parent".into(),
+                (None, Some(via)) => via.into(),
+            })
+        };
+        let refs = m.refs.iter().map(|r| format!("#{r}")).collect::<Vec<_>>().join(" ");
+        let refs = if refs.is_empty() { refs } else { format!(" refs=\"{refs}\"") };
+        let to = if m.to_id == Some(me.id) { String::new() } else { format!(" to=\"{}\"", name(m.to_id, None)?) };
+        // The body must not be able to end this message and fake another one.
+        let mut body: String = m.body.chars().take(50_000).collect();
+        if body.len() < m.body.len() {
+            body += "\n[cut off]";
+        }
+        let body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
+        Ok(format!(
+            "<message id=\"#{}\" from=\"{}\"{to}{refs} at=\"{}\">\n{body}\n</message>",
+            m.id,
+            name(m.from_id, m.via.as_deref())?,
+            time(m.created_at),
+        ))
+    }
+}
+
+fn time(t: i64) -> String {
+    chrono::DateTime::from_timestamp(t, 0).unwrap_or_default().format("%a %Y-%m-%d %H:%M UTC").to_string()
+}
+
+fn random_token() -> String {
+    rand::random::<[u8; 24]>().iter().map(|b| format!("{b:02x}")).collect()
+}

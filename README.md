@@ -1,0 +1,110 @@
+# agent-hub
+
+A tree of agents that run on their own, and one place to talk to them.
+
+You post messages to the root agent and it posts messages to you, at any time and in any order.
+Root creates agents below it, which create agents below them. Everything else, such as integrations,
+schedules or servers, is code the agents write themselves.
+
+## The whole model
+
+- **An agent** is a directory, an Arch Linux container and a place in the tree. It remembers nothing
+  between runs except its files, above all `MEMORY.md`.
+- **A message** goes from an agent to its parent or a child. It has a number and can refer to others.
+  You are root's parent.
+- **A run** starts when an agent has new messages and ends when it has nothing left to do.
+  Messages that arrive meanwhile are shown to it between two steps.
+- **A webhook** is a URL that turns every POST into a message to one agent. That is how programs wake
+  agents: cron jobs, scripts on other machines, outside services, other hubs.
+
+The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
+containers through the Docker socket. Agents have ten tools: `bash`, `create_agent`, `set_budget`,
+`destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
+`create_webhook` and `delete_webhook`.
+
+## Install
+
+You need an x86-64 Linux machine used for nothing else, with Docker, and two domains pointing to it.
+
+```bash
+./setup.sh hub.example.com ntfy.example.com
+```
+
+It asks for an Anthropic API key and prints how to log in and how to set up the ntfy app. Run
+`./setup.sh` again after pulling changes. All settings are in `.env`, explained in `.env.example`.
+After changing them, run `docker compose up -d`.
+
+The default model, Claude Opus 5.6, requires 30-day data retention in your Anthropic organization.
+
+## When something goes wrong
+
+| What happens | What the hub does |
+|---|---|
+| A run fails | Repeats it after 1 and 4 minutes, then stops the agent and tells its parent |
+| Root is stopped | Tells you. Post it a message to start it again |
+| A daily budget is used up | Pauses that agent and everything below it until 00:00 UTC, and tells its parent |
+| The model API fails | Everyone retries every 5 minutes, and you are told once |
+| The context is nearly full | The agent saves its state and continues in a fresh run |
+| The hub restarts | Interrupted runs are repeated from the beginning |
+
+A repeated run sees its unfinished messages again, so an action from the first attempt can happen twice.
+
+The *Agents* page shows every message, run and command, and lets you stop agents or change budgets.
+Budgets are checked before each model call, so agents running at that moment can exceed them slightly.
+They are calculated from list prices. Also set a spend limit in the Anthropic Console.
+
+## Files
+
+```
+$DATA_DIR/hub.db                            agents, messages, runs
+$DATA_DIR/agents/root/home                  root's home directory
+$DATA_DIR/agents/root/children/x/home       its child x, and so on
+$DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
+```
+
+Containers are disposable. To move all agents to a new image:
+
+```bash
+docker build --pull --no-cache -t agent-hub-agent agent
+docker ps -aq --filter label=agent-hub | xargs docker rm -f
+docker compose restart hub
+```
+
+**Backup:** put `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` and the storage's credentials in `backup.env`
+and run `backup.sh` daily from the host's cron. **Restore:** stop the hub, restore `$DATA_DIR` with
+restic, rename `hub-backup.db` to `hub.db`, put `hub.env` back as `.env`, and run `./setup.sh`.
+
+What agents build on other machines is not part of this. They have to copy what matters into their home.
+
+## Security
+
+- The hub has the Docker socket, so it has full control over the machine. Agents never get it.
+- Agents are root in their containers, with few capabilities. A container is not a perfect wall, so keep
+  nothing else on this machine.
+- Agents have full internet access, and can reach each other's network ports and the machine itself.
+  Use a machine without cloud permissions attached to it.
+- Everything an agent reads can try to manipulate it. Only give it credentials whose misuse you can live with.
+- The disk space of agents is not limited yet.
+
+## Second hub
+
+An agent can install another hub on another machine. Set its `PARENT_URL` to a webhook of the agent
+that owns it. Its root then reports there instead of to a human, and creates a webhook for the answers.
+
+## Code
+
+| File | |
+|---|---|
+| `src/main.rs` | When agents run, what happens after a run, outgoing messages |
+| `src/agent.rs` | One run: what the agent sees, and the model loop |
+| `src/tools.rs` | The tools |
+| `src/docker.rs` | Containers and running commands in them |
+| `src/db.rs`, `src/schema.sql` | All state |
+| `src/web.rs`, `ui/` | Web UI and webhooks |
+| `src/prompt.md` | What every agent is told. **Behavior is mostly changed here** |
+
+Tests: `cargo test`, and `tests/e2e.py`, which runs everything against a scripted model:
+
+```bash
+docker build -t agent-hub-agent agent && docker build -t agent-hub-test . && tests/e2e.py
+```

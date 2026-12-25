@@ -1,0 +1,540 @@
+//! All state except the agents' files. Plain SQL behind one lock.
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+use std::{path::Path, sync::Mutex};
+
+pub struct Db(Mutex<Connection>);
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Agent {
+    pub id: i64,
+    pub parent_id: Option<i64>,
+    pub name: String,
+    pub brief: String,
+    pub budget: f64,
+    pub state: String,
+    pub failures: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Message {
+    pub id: i64,
+    pub from_id: Option<i64>,
+    pub via: Option<String>,
+    pub to_id: Option<i64>,
+    pub body: String,
+    pub refs: Vec<i64>,
+    pub created_at: i64,
+    pub handled_at: Option<i64>,
+}
+
+/// Who a message comes from.
+pub enum From {
+    Agent(i64),
+    Human,
+    Hub,
+    Webhook(String),
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+/// Start of the current UTC day.
+pub fn today() -> i64 {
+    now() / 86400 * 86400
+}
+
+const AGENT: &str = "id, parent_id, name, brief, budget, state, failures";
+const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at";
+/// `tree` is the agent ?1 and all its descendants, destroyed ones included.
+const TREE: &str = "WITH RECURSIVE tree(id) AS (
+    SELECT ?1 UNION ALL SELECT a.id FROM agents a JOIN tree ON a.parent_id = tree.id)";
+
+fn agent(r: &Row) -> rusqlite::Result<Agent> {
+    Ok(Agent {
+        id: r.get(0)?,
+        parent_id: r.get(1)?,
+        name: r.get(2)?,
+        brief: r.get(3)?,
+        budget: r.get(4)?,
+        state: r.get(5)?,
+        failures: r.get(6)?,
+    })
+}
+
+fn message(r: &Row) -> rusqlite::Result<Message> {
+    Ok(Message {
+        id: r.get(0)?,
+        from_id: r.get(1)?,
+        via: r.get(2)?,
+        to_id: r.get(3)?,
+        body: r.get(4)?,
+        refs: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
+        created_at: r.get(6)?,
+        handled_at: r.get(7)?,
+    })
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        Ok(Db(Mutex::new(db)))
+    }
+
+    fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
+        Ok(self.0.lock().unwrap().execute(sql, p)?)
+    }
+
+    fn query<T>(
+        &self,
+        sql: &str,
+        p: impl rusqlite::Params,
+        f: impl FnMut(&Row) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let db = self.0.lock().unwrap();
+        let mut stmt = db.prepare(sql)?;
+        let rows = stmt.query_map(p, f)?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    // --- agents ---
+
+    pub fn create_agent(&self, parent: Option<i64>, name: &str, brief: &str, budget: f64) -> Result<i64> {
+        let db = self.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO agents (parent_id, name, brief, budget, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![parent, name, brief, budget, now()],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// All agents that are not destroyed, parents before children.
+    pub fn agents(&self) -> Result<Vec<Agent>> {
+        self.query(&format!("SELECT {AGENT} FROM agents WHERE state != 'destroyed' ORDER BY id"), [], agent)
+    }
+
+    pub fn agent(&self, id: i64) -> Result<Agent> {
+        match self.query(&format!("SELECT {AGENT} FROM agents WHERE id = ?1"), [id], agent)?.pop() {
+            Some(a) => Ok(a),
+            None => bail!("no agent with id {id}"),
+        }
+    }
+
+    pub fn root(&self) -> Result<Option<Agent>> {
+        let sql = format!("SELECT {AGENT} FROM agents WHERE parent_id IS NULL AND state != 'destroyed'");
+        Ok(self.query(&sql, [], agent)?.pop())
+    }
+
+    pub fn child(&self, parent: i64, name: &str) -> Result<Agent> {
+        let sql = format!("SELECT {AGENT} FROM agents WHERE parent_id = ?1 AND name = ?2 AND state != 'destroyed'");
+        match self.query(&sql, params![parent, name], agent)?.pop() {
+            Some(a) => Ok(a),
+            None => bail!("you have no child named {name:?}"),
+        }
+    }
+
+    /// The names from the root down to this agent.
+    pub fn path(&self, id: i64) -> Result<Vec<String>> {
+        let mut path = vec![];
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let a = self.agent(id)?;
+            path.insert(0, a.name);
+            next = a.parent_id;
+        }
+        Ok(path)
+    }
+
+    /// The agent and all living descendants.
+    pub fn subtree(&self, id: i64) -> Result<Vec<Agent>> {
+        let sql = format!("{TREE} SELECT {AGENT} FROM agents WHERE id IN tree AND state != 'destroyed' ORDER BY id");
+        self.query(&sql, [id], agent)
+    }
+
+    pub fn destroy(&self, id: i64) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        tx.execute(&format!("{TREE} DELETE FROM webhooks WHERE agent_id IN tree"), [id])?;
+        tx.execute(
+            &format!("{TREE} UPDATE messages SET handled_at = ?2 WHERE handled_at IS NULL AND to_id IN tree"),
+            [id, now()],
+        )?;
+        tx.execute(&format!("{TREE} UPDATE agents SET state = 'destroyed' WHERE id IN tree"), [id])?;
+        Ok(tx.commit()?)
+    }
+
+    /// Makes a stopped or waiting agent run again as soon as it has something to do.
+    pub fn activate(&self, id: i64) -> Result<()> {
+        self.exec(
+            "UPDATE agents SET failures = 0, state = 'active',
+             retry_at = CASE WHEN state = 'stopped' OR retry_at IS NOT NULL THEN ?2 END
+             WHERE id = ?1 AND state != 'destroyed'",
+            [id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn stop(&self, id: i64) -> Result<()> {
+        self.exec("UPDATE agents SET state = 'stopped', retry_at = NULL WHERE id = ?1 AND state = 'active'", [id])?;
+        Ok(())
+    }
+
+    pub fn retry(&self, id: i64, at: i64, failures: i64) -> Result<()> {
+        self.exec(
+            "UPDATE agents SET retry_at = ?2, failures = ?3 WHERE id = ?1 AND state = 'active'",
+            [id, at, failures],
+        )?;
+        Ok(())
+    }
+
+    pub fn reset_failures(&self, id: i64) -> Result<()> {
+        self.exec("UPDATE agents SET failures = 0 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Agents with something to do, those closest to the human first.
+    pub fn runnable(&self) -> Result<Vec<Agent>> {
+        let sql = format!(
+            "WITH RECURSIVE t(tid, depth) AS (
+               SELECT id, 0 FROM agents WHERE parent_id IS NULL
+               UNION ALL SELECT a.id, depth + 1 FROM agents a JOIN t ON a.parent_id = tid)
+             SELECT {AGENT} FROM agents JOIN t ON tid = id
+             WHERE state = 'active' AND CASE WHEN retry_at IS NOT NULL THEN retry_at <= ?1
+               ELSE EXISTS (SELECT 1 FROM messages WHERE to_id = agents.id AND delivered_at IS NULL AND handled_at IS NULL)
+             END ORDER BY depth, id"
+        );
+        self.query(&sql, [now()], agent)
+    }
+
+    // --- budgets ---
+
+    pub fn spent_today(&self, id: i64) -> Result<f64> {
+        let sql = format!("{TREE} SELECT coalesce(sum(cost), 0.0) FROM calls WHERE agent_id IN tree AND at >= ?2");
+        Ok(self.query(&sql, [id, today()], |r| r.get(0))?[0])
+    }
+
+    /// The agent or ancestor whose daily budget is used up, if any.
+    pub fn over_budget(&self, id: i64) -> Result<Option<Agent>> {
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let a = self.agent(id)?;
+            if self.spent_today(id)? >= a.budget {
+                return Ok(Some(a));
+            }
+            next = a.parent_id;
+        }
+        Ok(None)
+    }
+
+    /// True the first time it is called for this agent today.
+    pub fn claim_budget_notice(&self, id: i64) -> Result<bool> {
+        Ok(self.exec("UPDATE agents SET budget_notice = ?2 WHERE id = ?1 AND budget_notice < ?2", [id, today()])? > 0)
+    }
+
+    pub fn set_budget(&self, id: i64, budget: f64) -> Result<()> {
+        self.exec("UPDATE agents SET budget = ?2, budget_notice = 0 WHERE id = ?1", params![id, budget])?;
+        // Whoever was waiting for tomorrow's budget can try again now.
+        self.exec(
+            &format!("{TREE} UPDATE agents SET retry_at = ?2 WHERE id IN tree AND retry_at IS NOT NULL"),
+            [id, now()],
+        )?;
+        Ok(())
+    }
+
+    // --- messages ---
+
+    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
+        let (from_id, via) = match from {
+            From::Agent(id) => (Some(id), None),
+            From::Human => (None, Some("human".to_string())),
+            From::Hub => (None, Some("hub".to_string())),
+            From::Webhook(name) => (None, Some(format!("webhook:{name}"))),
+        };
+        let db = self.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages (from_id, via, to_id, body, refs, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![from_id, via, to, body, serde_json::to_string(refs)?, now()],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// Everything unfinished (at the start of a run), or only what is new (during one).
+    /// At most 50, oldest first. Marks the result as delivered; the rest stays new.
+    pub fn deliver(&self, to: i64, only_new: bool) -> Result<Vec<Message>> {
+        let new = if only_new { "AND delivered_at IS NULL" } else { "" };
+        let sql = format!("SELECT {MESSAGE} FROM messages WHERE to_id = ?1 AND handled_at IS NULL {new} ORDER BY id LIMIT 50");
+        let messages = self.query(&sql, [to], message)?;
+        if let Some(last) = messages.last() {
+            self.exec(
+                "UPDATE messages SET delivered_at = ?3 WHERE to_id = ?1 AND id <= ?2 AND delivered_at IS NULL",
+                [to, last.id, now()],
+            )?;
+        }
+        Ok(messages)
+    }
+
+    pub fn undelivered(&self, to: i64) -> Result<i64> {
+        let sql = "SELECT count(*) FROM messages WHERE to_id = ?1 AND delivered_at IS NULL AND handled_at IS NULL";
+        Ok(self.query(sql, [to], |r| r.get(0))?[0])
+    }
+
+    pub fn open_count(&self, to: i64) -> Result<i64> {
+        Ok(self.query("SELECT count(*) FROM messages WHERE to_id = ?1 AND handled_at IS NULL", [to], |r| r.get(0))?[0])
+    }
+
+    /// `to` is None for messages to the human. Returns false if there is no such message.
+    pub fn finish(&self, to: Option<i64>, id: i64) -> Result<bool> {
+        Ok(self.exec(
+            "UPDATE messages SET handled_at = coalesce(handled_at, ?3) WHERE id = ?1 AND to_id IS ?2",
+            params![id, to, now()],
+        )? > 0)
+    }
+
+    /// Messages this agent sent or received, newest first.
+    pub fn search(&self, agent: i64, text: &str, ids: &[i64], limit: i64) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT {MESSAGE} FROM messages WHERE (from_id = ?1 OR to_id = ?1) AND instr(lower(body), lower(?2)) > 0
+             AND (?3 = '[]' OR id IN (SELECT value FROM json_each(?3))) ORDER BY id DESC LIMIT ?4"
+        );
+        self.query(&sql, params![agent, text, serde_json::to_string(ids)?, limit], message)
+    }
+
+    /// The conversation between the human and the root agent, newest first.
+    pub fn human_messages(&self, before: i64, limit: i64) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT {MESSAGE} FROM messages WHERE (to_id IS NULL OR via = 'human') AND id < ?1 ORDER BY id DESC LIMIT ?2"
+        );
+        self.query(&sql, [before, limit], message)
+    }
+
+    /// Messages to the outside that ntfy or the parent hub has not accepted yet.
+    pub fn outbox(&self) -> Result<Vec<Message>> {
+        let sql = format!("SELECT {MESSAGE} FROM messages WHERE to_id IS NULL AND delivered_at IS NULL ORDER BY id LIMIT 20");
+        self.query(&sql, [], message)
+    }
+
+    pub fn sent(&self, id: i64) -> Result<()> {
+        self.exec("UPDATE messages SET delivered_at = ?2 WHERE id = ?1", [id, now()])?;
+        Ok(())
+    }
+
+    // --- webhooks ---
+
+    pub fn create_webhook(&self, agent: i64, name: &str, token: &str) -> Result<()> {
+        self.exec("INSERT INTO webhooks (token, agent_id, name) VALUES (?1, ?2, ?3)", params![token, agent, name])?;
+        Ok(())
+    }
+
+    pub fn delete_webhook(&self, agent: i64, name: &str) -> Result<bool> {
+        Ok(self.exec("DELETE FROM webhooks WHERE agent_id = ?1 AND name = ?2", params![agent, name])? > 0)
+    }
+
+    /// (name, token) of each of the agent's webhooks.
+    pub fn webhooks(&self, agent: i64) -> Result<Vec<(String, String)>> {
+        self.query("SELECT name, token FROM webhooks WHERE agent_id = ?1 ORDER BY name", [agent], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+    }
+
+    pub fn webhook(&self, token: &str) -> Result<Option<(i64, String)>> {
+        let db = self.0.lock().unwrap();
+        Ok(db
+            .query_row("SELECT agent_id, name FROM webhooks WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
+    }
+
+    // --- runs ---
+
+    pub fn begin_run(&self, agent: i64) -> Result<i64> {
+        self.exec("UPDATE agents SET retry_at = NULL WHERE id = ?1", [agent])?;
+        let db = self.0.lock().unwrap();
+        db.execute("INSERT INTO runs (agent_id, started_at) VALUES (?1, ?2)", [agent, now()])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn end_run(&self, run: i64, outcome: &str) -> Result<()> {
+        self.exec("UPDATE runs SET ended_at = ?2, outcome = ?3 WHERE id = ?1", params![run, now(), outcome])?;
+        Ok(())
+    }
+
+    /// Called at startup: runs that were cut off by a restart are repeated.
+    pub fn recover(&self) -> Result<()> {
+        self.exec(
+            "UPDATE agents SET retry_at = ?1 WHERE state = 'active'
+             AND id IN (SELECT agent_id FROM runs WHERE ended_at IS NULL)",
+            [now()],
+        )?;
+        self.exec("UPDATE runs SET ended_at = ?1, outcome = 'interrupted: the hub restarted' WHERE ended_at IS NULL", [now()])?;
+        Ok(())
+    }
+
+    /// (outcome, end time) of the agent's last finished run.
+    pub fn last_run(&self, agent: i64) -> Result<Option<(String, i64)>> {
+        let sql = "SELECT outcome, ended_at FROM runs WHERE agent_id = ?1 AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1";
+        Ok(self.query(sql, [agent], |r| Ok((r.get(0)?, r.get(1)?)))?.pop())
+    }
+
+    pub fn event(&self, run: i64, kind: &str, body: &str) -> Result<()> {
+        self.exec("INSERT INTO events (run_id, at, kind, body) VALUES (?1, ?2, ?3, ?4)", params![run, now(), kind, body])?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn call(&self, run: i64, agent: i64, model: &str, tokens: [i64; 4], cost: f64) -> Result<()> {
+        let [input, cache_read, cache_write, output] = tokens;
+        self.exec(
+            "INSERT INTO calls (run_id, agent_id, at, model, input, cache_read, cache_write, output, cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![run, agent, now(), model, input, cache_read, cache_write, output, cost],
+        )?;
+        Ok(())
+    }
+
+    // --- for the UI ---
+
+    pub fn agent_messages(&self, agent: i64) -> Result<Vec<Message>> {
+        self.search(agent, "", &[], 100)
+    }
+
+    pub fn runs(&self, agent: i64) -> Result<Vec<serde_json::Value>> {
+        self.query(
+            "SELECT r.id, started_at, ended_at, outcome, count(c.id), coalesce(sum(cost), 0.0)
+             FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.agent_id = ?1
+             GROUP BY r.id ORDER BY r.id DESC LIMIT 50",
+            [agent],
+            |r| {
+                Ok(serde_json::json!({
+                    "id": r.get::<_, i64>(0)?, "started_at": r.get::<_, i64>(1)?,
+                    "ended_at": r.get::<_, Option<i64>>(2)?, "outcome": r.get::<_, Option<String>>(3)?,
+                    "calls": r.get::<_, i64>(4)?, "cost": r.get::<_, f64>(5)?,
+                }))
+            },
+        )
+    }
+
+    pub fn events(&self, run: i64) -> Result<Vec<serde_json::Value>> {
+        self.query("SELECT at, kind, body FROM events WHERE run_id = ?1 ORDER BY id", [run], |r| {
+            let body: String = r.get(2)?;
+            Ok(serde_json::json!({
+                "at": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?,
+                "body": serde_json::from_str::<serde_json::Value>(&body).unwrap_or(body.into()),
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db() -> (Db, i64, i64, i64) {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let root = db.create_agent(None, "root", "", 10.0).unwrap();
+        let child = db.create_agent(Some(root), "child", "", 5.0).unwrap();
+        let grandchild = db.create_agent(Some(child), "grandchild", "", 5.0).unwrap();
+        (db, root, child, grandchild)
+    }
+
+    fn runnable(db: &Db) -> Vec<i64> {
+        db.runnable().unwrap().iter().map(|a| a.id).collect()
+    }
+
+    #[test]
+    fn new_messages_wake_and_open_ones_do_not() {
+        let (db, root, child, _) = db();
+        assert!(runnable(&db).is_empty());
+        let m = db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
+        db.post(From::Human, Some(root), "hi", &[]).unwrap();
+        assert_eq!(runnable(&db), [root, child]);
+
+        assert_eq!(db.deliver(child, false).unwrap().len(), 1);
+        assert_eq!(runnable(&db), [root]);
+        assert_eq!(db.deliver(child, true).unwrap().len(), 0);
+        assert_eq!(db.deliver(child, false).unwrap().len(), 1); // still unfinished
+
+        assert!(!db.finish(Some(root), m).unwrap()); // someone else's message
+        assert!(db.finish(Some(child), m).unwrap());
+        assert_eq!(db.deliver(child, false).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_long_queue_is_delivered_in_parts() {
+        let (db, root, ..) = db();
+        for i in 0..70 {
+            db.post(From::Webhook("x".into()), Some(root), &i.to_string(), &[]).unwrap();
+        }
+        assert_eq!(db.deliver(root, false).unwrap().len(), 50);
+        assert_eq!(db.deliver(root, true).unwrap().len(), 20);
+        assert!(runnable(&db).is_empty());
+    }
+
+    #[test]
+    fn retry_and_stop() {
+        let (db, _, child, _) = db();
+        db.post(From::Webhook("x".into()), Some(child), "hi", &[]).unwrap();
+        db.retry(child, now() + 100, 1).unwrap();
+        assert!(runnable(&db).is_empty()); // waits even though there is a new message
+        db.stop(child).unwrap();
+        db.retry(child, now(), 1).unwrap();
+        assert!(runnable(&db).is_empty());
+        db.activate(child).unwrap();
+        assert_eq!(runnable(&db), [child]);
+        assert_eq!(db.agent(child).unwrap().failures, 0);
+    }
+
+    #[test]
+    fn spending_counts_for_all_ancestors() {
+        let (db, root, child, grandchild) = db();
+        let run = db.begin_run(grandchild).unwrap();
+        db.call(run, grandchild, "m", [0; 4], 4.0).unwrap();
+        assert_eq!(db.spent_today(root).unwrap(), 4.0);
+        assert!(db.over_budget(grandchild).unwrap().is_none());
+        db.set_budget(child, 3.0).unwrap();
+        assert_eq!(db.over_budget(grandchild).unwrap().unwrap().id, child);
+        assert!(db.over_budget(root).unwrap().is_none());
+        assert!(db.claim_budget_notice(child).unwrap());
+        assert!(!db.claim_budget_notice(child).unwrap());
+        db.destroy(child).unwrap();
+        assert_eq!(db.spent_today(root).unwrap(), 4.0); // destroying does not refund
+    }
+
+    #[test]
+    fn destroying_frees_the_name() {
+        let (db, root, child, grandchild) = db();
+        db.create_webhook(grandchild, "w", "token").unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
+        db.destroy(child).unwrap();
+        assert!(db.child(root, "child").is_err());
+        assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
+        assert!(db.webhook("token").unwrap().is_none());
+        assert!(runnable(&db).is_empty());
+        let again = db.create_agent(Some(root), "child", "", 1.0).unwrap();
+        assert!(db.search(again, "", &[], 10).unwrap().is_empty()); // not the old child's messages
+    }
+
+    #[test]
+    fn search_is_limited_to_own_messages() {
+        let (db, root, child, grandchild) = db();
+        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[]).unwrap();
+        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a]).unwrap();
+        let ids = |v: Vec<Message>| v.iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.search(child, "deploy", &[], 10).unwrap()), [b, a]);
+        assert_eq!(ids(db.search(root, "deploy", &[], 10).unwrap()), [a]);
+        assert_eq!(ids(db.search(child, "", &[a], 10).unwrap()), [a]);
+        assert!(db.search(root, "", &[b], 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_restart_repeats_interrupted_runs() {
+        let (db, _, child, _) = db();
+        db.begin_run(child).unwrap();
+        db.recover().unwrap();
+        assert_eq!(runnable(&db), [child]);
+        assert!(db.last_run(child).unwrap().unwrap().0.starts_with("interrupted"));
+    }
+}

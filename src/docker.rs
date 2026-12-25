@@ -1,0 +1,181 @@
+//! Agent containers, through the docker command line.
+
+use crate::{Hub, db::Agent};
+use anyhow::{Context, Result, bail};
+use std::{path::PathBuf, process::Stdio, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    time::timeout,
+};
+
+/// How much of a command's output an agent sees: this many bytes from each end.
+const KEEP: usize = 15_000;
+
+fn container(hub: &Hub, id: i64) -> String {
+    format!("{}-{id}", hub.cfg.agent_prefix)
+}
+
+async fn docker(args: &[&str]) -> Result<String> {
+    let out = Command::new("docker").args(args).stdin(Stdio::null()).kill_on_drop(true).output().await?;
+    if !out.status.success() {
+        bail!("docker {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `<data>/agents/root/children/<name>/children/...`, each with a `home` next to `children`.
+/// Agents only ever get `home` writable, so they cannot replace a directory on this path
+/// with a symlink and have the hub mount something else.
+pub fn dir(hub: &Hub, id: i64) -> Result<PathBuf> {
+    let path = hub.db.path(id)?;
+    Ok(hub.cfg.data_dir.join("agents").join(path.join("/children/")))
+}
+
+/// Makes sure the agent's container exists and runs.
+pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
+    let _lock = hub.docker_lock.lock().await;
+    if hub.db.agent(agent.id)?.state == "destroyed" {
+        bail!("agent {:?} was destroyed", agent.name);
+    }
+    let name = container(hub, agent.id);
+    match docker(&["inspect", "-f", "{{.State.Running}}", &name]).await {
+        Ok(s) if s == "true" => return Ok(()),
+        Ok(_) => return docker(&["start", &name]).await.map(drop),
+        Err(e) if e.to_string().to_lowercase().contains("no such") => {}
+        Err(e) => return Err(e),
+    }
+    let dir = dir(hub, agent.id)?;
+    let (home, children) = (dir.join("home"), dir.join("children"));
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&children)?;
+    let c = &hub.cfg;
+    let mut args: Vec<String> = [
+        "run", "-d", "--init", "--restart", "unless-stopped", "--name", &name, "--hostname", &agent.name,
+        "--label", "agent-hub", "--network", &c.agent_network,
+        "--memory", &c.agent_memory, "--cpus", &c.agent_cpus, "--pids-limit", "1024",
+        "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+    ]
+    .map(String::from)
+    .to_vec();
+    // What a package manager needs, and binding low ports.
+    for cap in ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "KILL", "SYS_CHROOT", "NET_BIND_SERVICE"] {
+        args.extend(["--cap-add".into(), cap.into()]);
+    }
+    args.extend(["-v".into(), format!("{}:/home/agent", home.display())]);
+    args.extend(["-v".into(), format!("{}:/home/agent/children:ro", children.display())]);
+    args.push(c.agent_image.clone());
+    docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
+}
+
+/// Removes the containers of destroyed agents and moves the topmost one's directory away.
+pub async fn remove(hub: &Hub, agents: &[Agent], dir: PathBuf) -> Result<()> {
+    let _lock = hub.docker_lock.lock().await;
+    for a in agents {
+        if let Err(e) = docker(&["rm", "-f", &container(hub, a.id)]).await {
+            eprintln!("removing container of agent {}: {e:#}", a.id);
+        }
+    }
+    let attic = hub.cfg.data_dir.join("destroyed");
+    std::fs::create_dir_all(&attic)?;
+    if dir.exists() {
+        std::fs::rename(&dir, attic.join(format!("{}-{}", agents[0].id, agents[0].name)))?;
+    }
+    Ok(())
+}
+
+/// Runs a bash script in the agent's container. Returns the combined output and exit code.
+pub async fn bash(hub: &Hub, agent: &Agent, script: &str, secs: u64) -> Result<(String, i32)> {
+    ensure(hub, agent).await?;
+    // The script goes through stdin because a single argument is limited to 128 KB.
+    let run = r#"exec 2>&1; script=$(cat); eval "$script" </dev/null"#;
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", "-w", "/home/agent", &container(hub, agent.id)])
+        .args(["timeout", "-k", "5", &secs.to_string(), "bash", "-c", run])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting docker")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let mut out = Clipped::default();
+    let mut err = vec![];
+    let work = async {
+        stdin.write_all(script.as_bytes()).await.ok();
+        drop(stdin);
+        let read_out = async {
+            let mut buf = vec![0; 65536];
+            while let Ok(n @ 1..) = stdout.read(&mut buf).await {
+                out.push(&buf[..n]);
+            }
+        };
+        let read_err = async { (&mut stderr).take(10_000).read_to_end(&mut err).await.ok() };
+        tokio::join!(read_out, read_err);
+        child.wait().await
+    };
+    // The inner `timeout` normally ends the command. This one is for when docker itself hangs.
+    let code = match timeout(Duration::from_secs(secs + 20), work).await {
+        Ok(status) => status?.code().unwrap_or(-1),
+        Err(_) => 124,
+    };
+    let mut text = out.text();
+    text += &String::from_utf8_lossy(&err); // only docker's own errors, see `exec 2>&1`
+    Ok((text, code))
+}
+
+/// Keeps the beginning and the end of a stream of any length.
+#[derive(Default)]
+struct Clipped {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    dropped: usize,
+}
+
+impl Clipped {
+    fn push(&mut self, data: &[u8]) {
+        let n = data.len().min(KEEP - self.head.len());
+        self.head.extend(&data[..n]);
+        self.tail.extend(&data[n..]);
+        if self.tail.len() > KEEP {
+            let extra = self.tail.len() - KEEP;
+            self.tail.drain(..extra);
+            self.dropped += extra;
+        }
+    }
+
+    fn text(&self) -> String {
+        if self.dropped == 0 {
+            return String::from_utf8_lossy(&[&self.head[..], &self.tail[..]].concat()).into();
+        }
+        format!(
+            "{}\n[... {} bytes left out; write long output to a file and read parts of it ...]\n{}",
+            String::from_utf8_lossy(&self.head),
+            self.dropped,
+            String::from_utf8_lossy(&self.tail)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_the_middle() {
+        let mut c = Clipped::default();
+        for i in 0..10_000 {
+            c.push(format!("line {i}\n").as_bytes());
+        }
+        let text = c.text();
+        assert!(text.starts_with("line 0\n") && text.ends_with("line 9999\n"));
+        assert!(text.contains("bytes left out") && text.len() < 2 * KEEP + 200);
+
+        let mut c = Clipped::default();
+        c.push(&vec![b'x'; KEEP + 5]);
+        assert_eq!(c.text().len(), KEEP + 5);
+    }
+}

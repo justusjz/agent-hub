@@ -1,0 +1,49 @@
+name: agent-hub
+
+services:
+  hub:
+    build: .
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      # Gives the hub control over the whole machine. Never mount this into an agent.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Same path inside and outside, because the hub tells Docker which host directories to mount.
+      - ${DATA_DIR}:${DATA_DIR}
+    networks: [default, agents]
+    depends_on: [ntfy]
+
+  ntfy:
+    image: binwiederhier/ntfy
+    command: serve
+    restart: unless-stopped
+    environment:
+      NTFY_BASE_URL: https://${NTFY_DOMAIN}
+      NTFY_LISTEN_HTTP: ":80"
+      NTFY_BEHIND_PROXY: "true"
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      NTFY_AUTH_FILE: /var/lib/ntfy/user.db
+      NTFY_AUTH_DEFAULT_ACCESS: deny-all
+      # Needed for instant notifications on iPhones. Only a message ID goes there, no content.
+      NTFY_UPSTREAM_BASE_URL: https://ntfy.sh
+    volumes: [ntfy:/var/lib/ntfy]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      HUB_DOMAIN: ${HUB_DOMAIN}
+      NTFY_DOMAIN: ${NTFY_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+networks:
+  agents:
+    name: agents
+
+volumes:
+  ntfy:
+  caddy:
