@@ -68,6 +68,22 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
     docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
 }
 
+/// Stops the container and everything in it. `ensure` starts it again.
+pub async fn stop(hub: &Hub, agent: &Agent) -> Result<()> {
+    let _lock = hub.docker_lock.lock().await;
+    docker(&["stop", "-t", "3", &container(hub, agent.id)]).await.map(drop)
+}
+
+/// Bytes in the agent's home directory plus what was written elsewhere in its container.
+pub async fn disk_usage(hub: &Hub, agent: &Agent) -> Result<u64> {
+    let written = docker(&["inspect", "--size", "-f", "{{.SizeRw}}", &container(hub, agent.id)]).await?;
+    let home = dir(hub, agent.id)?.join("home");
+    // Files can vanish while du runs, which it reports as an error but counts the rest.
+    let out = Command::new("du").arg("-skx").arg(home).kill_on_drop(true).output().await?;
+    let kb = String::from_utf8_lossy(&out.stdout).split_whitespace().next().and_then(|n| n.parse::<u64>().ok());
+    Ok(written.parse::<u64>()? + kb.context("du printed nothing")? * 1024)
+}
+
 /// Called at startup: gets the current agent image and removes containers made from an older one.
 /// `ensure` then creates them again.
 pub async fn update(hub: &Hub) -> Result<()> {

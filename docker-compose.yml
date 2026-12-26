@@ -10,7 +10,7 @@ name: agent-hub
 
 services:
   hub:
-    image: ghcr.io/OWNER/agent-hub
+    image: ghcr.io/justusjz/agent-hub
     init: true
     restart: unless-stopped
     depends_on: [ntfy]
@@ -25,7 +25,7 @@ services:
       PUBLIC_URL: https://${HUB_DOMAIN:?}
       HUB_PASSWORD: ${PASSWORD:?}
       DATA_DIR: ${DATA_DIR:-/srv/agent-hub}
-      AGENT_IMAGE: ghcr.io/OWNER/agent-hub-agent
+      AGENT_IMAGE: ghcr.io/justusjz/agent-hub-agent
       NTFY_URL: http://ntfy
       NTFY_TOPIC: hub
       NTFY_USER: hub
@@ -36,6 +36,8 @@ services:
       # EFFORT: medium          # low, medium, high, xhigh, max
       # ROOT_BUDGET: 20         # USD per day for everything together. Only used when root is created
       # AGENT_BUDGET: 5         # USD per day for a new agent, unless its parent says otherwise
+      # AGENT_DISK: 10          # GB for a new agent, unless its parent says otherwise
+      # DISK_RESERVE: ""        # GB to keep free on this machine, by default 10% but at most 10 GB
       # MAX_RUNS: 4             # agents working at the same time, not counting root
       # MAX_AGENTS: 50
       # CONTEXT_LIMIT: 150000   # tokens after which an agent saves its state and starts fresh

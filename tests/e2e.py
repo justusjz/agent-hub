@@ -108,11 +108,12 @@ def main():
         "full": script({"tokens": 160000, "do": [bash("true")]}, [bash("echo saved >MEMORY.md"), FINISH]),
         "wordy": script({"stop": "max_tokens"}, [FINISH]),
         "evil": script([bash(f"ln -s {DATA}/hub.db MEMORY.md; ln -s / notes; rm -rf children; ls -la")], [FINISH]),
+        "hog": script([bash("sleep 3; head -c 45M /dev/urandom >a; sleep 3; head -c 20M /dev/urandom >/b; sleep 100")], [FINISH]),
         "doomed": script([make("grandchild")], [post("grandchild", "hello"), bash("echo kept >file")], [bash("sleep 300", timeout=400)]),
     }
     first = human(script(
         [make(n, **({"daily_budget": 0.3} if n == "pricey" else {})) for n in children] + [make("Bad Name"), make("worker")],
-        [post(n, s) for n, s in children.items()] + [post("stranger", "x")],
+        [["set_limits", {"name": "hog", "disk": 0.05}]] + [post(n, s) for n, s in children.items()] + [post("stranger", "x")],
         [post("parent", "children are working <b>&</b>", [-1]), FINISH]))
     wait("root answers", lambda: told("children are working"), 60)
     check("the answer refers to the question", told("children are working")["refs"] == [first])
@@ -143,9 +144,17 @@ def main():
     # Budget: 100000 tokens are $0.40, more than the $0.30 allowed.
     wait("budget stops the agent", lambda: "daily budget used up" in outcomes("pricey"))
     wait("its parent is told about the budget", lambda: any("used up its daily budget" in m["body"] for m in details("root")["messages"]))
-    human(script([["set_budget", {"name": "pricey", "daily_budget": 50}], FINISH]))
+    human(script([["set_limits", {"name": "pricey", "daily_budget": 50}], FINISH]))
     # The script starts over in the new run, so it spends another $0.40 and finishes.
     wait("a higher budget lets it continue", lambda: outcomes("pricey")[0] == "done")
+
+    # Disk: 47 MB in the home directory, then 21 MB elsewhere, with a limit of 50 MB
+    wait("a full disk stops the agent", lambda: agents()["hog"]["state"] == "stopped")
+    check("after a warning", any("Clean up" in m["body"] for m in details("hog")["messages"]))
+    wait("its container is stopped too", lambda: sh("docker", "inspect", "-f", "{{.State.Running}}", box("hog")) == "false")
+    wait("its parent is told about the disk", lambda: any('I stopped "root/hog"' in m["body"] and "disk space" in m["body"] for m in details("root")["messages"]))
+    human(script([bash("rm a /b; ls -a", agent="hog")], [FINISH]))
+    wait("the parent can clean up", lambda: agents()["hog"]["disk"] < 0.01)
 
     # Context
     wait("full context leads to a fresh run", lambda: outcomes("full") == ["done", "context full, continuing in a new run"])
@@ -191,6 +200,10 @@ def main():
         if b["type"] == "tool_result" for p in str(b["content"]).replace("\\n", " ").replace("'", " ").split() if p.startswith("http://subhub")])[0]
     sh("docker", "exec", box("worker"), "curl", "-sf", "-d", "greetings from above", hook)
     wait("and can answer", lambda: any(m["via"] == "webhook:parent" for m in http(sub + "/api/agents/1")[1]["messages"]))
+
+    # The second hub believes that its machine's disk is almost full.
+    http(sub + "/api/messages", {"body": script([bash("head -c 90M /dev/urandom >a; sleep 100")])})
+    wait("a runaway is stopped when the machine is full", lambda: http(sub + "/api/agents")[1][0]["state"] == "stopped")
 
     # A message in the middle of a run
     human(script([bash("sleep 4")], [FINISH]))

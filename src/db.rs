@@ -14,6 +14,8 @@ pub struct Agent {
     pub name: String,
     pub brief: String,
     pub budget: f64,
+    pub disk_limit: f64,
+    pub disk_mark: i64,
     pub state: String,
     pub failures: i64,
 }
@@ -47,7 +49,7 @@ pub fn today() -> i64 {
     now() / 86400 * 86400
 }
 
-const AGENT: &str = "id, parent_id, name, brief, budget, state, failures";
+const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark";
 const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
@@ -62,6 +64,8 @@ fn agent(r: &Row) -> rusqlite::Result<Agent> {
         budget: r.get(4)?,
         state: r.get(5)?,
         failures: r.get(6)?,
+        disk_limit: r.get(7)?,
+        disk_mark: r.get(8)?,
     })
 }
 
@@ -112,11 +116,11 @@ impl Db {
 
     // --- agents ---
 
-    pub fn create_agent(&self, parent: Option<i64>, name: &str, brief: &str, budget: f64) -> Result<i64> {
+    pub fn create_agent(&self, parent: Option<i64>, name: &str, brief: &str, budget: f64, disk: f64) -> Result<i64> {
         let db = self.0.lock().unwrap();
         db.execute(
-            "INSERT INTO agents (parent_id, name, brief, budget, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![parent, name, brief, budget, now()],
+            "INSERT INTO agents (parent_id, name, brief, budget, disk_limit, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![parent, name, brief, budget, disk, now()],
         )?;
         Ok(db.last_insert_rowid())
     }
@@ -251,6 +255,18 @@ impl Db {
             &format!("{TREE} UPDATE agents SET retry_at = ?2 WHERE id IN tree AND retry_at IS NOT NULL"),
             [id, now()],
         )?;
+        Ok(())
+    }
+
+    // --- disk ---
+
+    pub fn set_disk_limit(&self, id: i64, gb: f64) -> Result<()> {
+        self.exec("UPDATE agents SET disk_limit = ?2, disk_mark = 0 WHERE id = ?1", params![id, gb])?;
+        Ok(())
+    }
+
+    pub fn mark_disk(&self, id: i64, mark: i64) -> Result<()> {
+        self.exec("UPDATE agents SET disk_mark = ?2 WHERE id = ?1", [id, mark])?;
         Ok(())
     }
 
@@ -442,9 +458,9 @@ mod tests {
 
     fn db() -> (Db, i64, i64, i64) {
         let db = Db::open(Path::new(":memory:")).unwrap();
-        let root = db.create_agent(None, "root", "", 10.0).unwrap();
-        let child = db.create_agent(Some(root), "child", "", 5.0).unwrap();
-        let grandchild = db.create_agent(Some(child), "grandchild", "", 5.0).unwrap();
+        let root = db.create_agent(None, "root", "", 10.0, 1.0).unwrap();
+        let child = db.create_agent(Some(root), "child", "", 5.0, 1.0).unwrap();
+        let grandchild = db.create_agent(Some(child), "grandchild", "", 5.0, 1.0).unwrap();
         (db, root, child, grandchild)
     }
 
@@ -521,7 +537,7 @@ mod tests {
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
         assert!(db.webhook("token").unwrap().is_none());
         assert!(runnable(&db).is_empty());
-        let again = db.create_agent(Some(root), "child", "", 1.0).unwrap();
+        let again = db.create_agent(Some(root), "child", "", 1.0, 1.0).unwrap();
         assert!(db.search(again, "", &[], 10).unwrap().is_empty()); // not the old child's messages
     }
 

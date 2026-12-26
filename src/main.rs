@@ -3,6 +3,7 @@
 mod agent;
 mod config;
 mod db;
+mod disk;
 mod docker;
 mod tools;
 mod web;
@@ -36,6 +37,8 @@ pub struct Hub {
     wake: Notify,
     outbox: Notify,
     running: Mutex<HashMap<i64, AbortHandle>>,
+    /// Bytes used by each agent when last measured.
+    disk: Mutex<HashMap<i64, u64>>,
     docker_lock: tokio::sync::Mutex<()>,
     api_down: AtomicBool,
 }
@@ -47,7 +50,7 @@ async fn main() -> Result<()> {
     let db = Db::open(&cfg.data_dir.join("hub.db"))?;
     db.recover()?;
     if db.root()?.is_none() {
-        db.create_agent(None, "root", ROOT_BRIEF, cfg.root_budget)?;
+        db.create_agent(None, "root", ROOT_BRIEF, cfg.root_budget, cfg.agent_disk)?;
     }
     let hub = Arc::new(Hub {
         db,
@@ -56,6 +59,7 @@ async fn main() -> Result<()> {
         wake: Notify::new(),
         outbox: Notify::new(),
         running: Default::default(),
+        disk: Default::default(),
         docker_lock: Default::default(),
         api_down: false.into(),
         cfg,
@@ -72,6 +76,7 @@ async fn main() -> Result<()> {
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
     tokio::spawn(hub.clone().copy_database());
+    tokio::spawn(disk::watch(hub.clone()));
 
     let listener = tokio::net::TcpListener::bind(&hub.cfg.listen).await?;
     eprintln!("listening on {}", hub.cfg.listen);
@@ -160,7 +165,7 @@ impl Hub {
                 self.db.end_run(run, "daily budget used up")?;
                 self.db.retry(a.id, today() + 86400, a.failures)?;
                 if self.db.claim_budget_notice(who.id)? {
-                    let how = if who.parent_id.is_some() { "with set_budget" } else { "in the web UI" };
+                    let how = if who.parent_id.is_some() { "with set_limits" } else { "in the web UI" };
                     let text = format!(
                         "{:?} has used up its daily budget of ${:.2}. It and its children pause until 00:00 UTC, unless \
                          you raise the budget {how}.",
@@ -212,6 +217,11 @@ impl Hub {
 
     fn is_running(&self, id: i64) -> bool {
         self.running.lock().unwrap().contains_key(&id)
+    }
+
+    /// In GB, as last measured.
+    fn disk_used(&self, id: i64) -> f64 {
+        self.disk.lock().unwrap().get(&id).copied().unwrap_or(0) as f64 / disk::GB
     }
 
     fn abort(&self, id: i64) {

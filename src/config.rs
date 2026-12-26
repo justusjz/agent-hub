@@ -13,6 +13,11 @@ pub struct Config {
     pub price: Price,
     pub root_budget: f64,
     pub agent_budget: f64,
+    /// GB per agent.
+    pub agent_disk: f64,
+    /// GB to keep free on the machine. By default a tenth of the disk, but at most 10 GB.
+    pub disk_reserve: Option<f64>,
+    pub disk_check_seconds: u64,
     pub max_runs: usize,
     pub max_agents: usize,
     pub context_limit: i64,
@@ -115,6 +120,12 @@ impl Config {
             price,
             root_budget: or("ROOT_BUDGET", 20.0)?,
             agent_budget: or("AGENT_BUDGET", 5.0)?,
+            agent_disk: or("AGENT_DISK", 10.0)?,
+            disk_reserve: match var("DISK_RESERVE") {
+                Some(_) => Some(or("DISK_RESERVE", 0.0)?),
+                None => None,
+            },
+            disk_check_seconds: or("DISK_CHECK_SECONDS", 60)?,
             max_runs: or("MAX_RUNS", 4)?,
             max_agents: or("MAX_AGENTS", 50)?,
             context_limit: or("CONTEXT_LIMIT", 150_000)?,

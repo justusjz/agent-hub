@@ -52,7 +52,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/agents/{id}", get(agent))
         .route("/agents/{id}/stop", post(stop))
         .route("/agents/{id}/start", post(start))
-        .route("/agents/{id}/budget", post(budget))
+        .route("/agents/{id}/limits", post(limits))
         .route("/runs/{id}", get(run))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
@@ -147,6 +147,7 @@ async fn agents(State(hub): S) -> Reply {
         let mut v = json!(a);
         v["running"] = hub.is_running(a.id).into();
         v["open"] = hub.db.open_count(a.id)?.into();
+        v["disk"] = hub.disk_used(a.id).into();
         v["spent"] = hub.db.spent_today(a.id)?.into();
         list.push(v);
     }
@@ -180,16 +181,22 @@ async fn start(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Repl
 }
 
 #[derive(Deserialize)]
-struct Budget {
-    budget: f64,
+struct Limits {
+    budget: Option<f64>,
+    disk: Option<f64>,
 }
 
-async fn budget(State(hub): S, Path(id): Path<i64>, Json(b): Json<Budget>) -> Reply {
-    if b.budget <= 0.0 {
-        return Err(Error(StatusCode::BAD_REQUEST, "the budget must be positive".into()));
+async fn limits(State(hub): S, Path(id): Path<i64>, Json(l): Json<Limits>) -> Reply {
+    if l.budget.into_iter().chain(l.disk).any(|x| x <= 0.0) {
+        return Err(Error(StatusCode::BAD_REQUEST, "limits must be positive".into()));
     }
-    hub.db.set_budget(id, b.budget)?;
-    hub.wake.notify_one();
+    if let Some(gb) = l.disk {
+        hub.db.set_disk_limit(id, gb)?;
+    }
+    if let Some(budget) = l.budget {
+        hub.db.set_budget(id, budget)?;
+        hub.wake.notify_one();
+    }
     Ok(Json(json!({})))
 }
 

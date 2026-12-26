@@ -12,6 +12,7 @@ function el(tag, props = {}, ...children) {
 const link = (href, text) => el('a', { href }, text)
 const button = (text, onclick) => el('button', { type: 'button', className: 'link', onclick }, text)
 const time = t => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+const gb = a => `${a.disk.toFixed(1)} of ${a.disk_limit} GB`
 const usd = x => '$' + x.toFixed(2)
 
 async function api(path, body) {
@@ -114,13 +115,18 @@ async function showAgents() {
       name.style.paddingLeft = depth * 1.25 + 'rem'
       rows.push(el('tr', {}, name,
         el('td', { className: a.state === 'stopped' ? 'warn' : '' }, state(a)),
-        cell(String(a.open)), cell(`${usd(a.spent)} of ${usd(a.budget)}`)))
+        cell(String(a.open)), cell(`${usd(a.spent)} of ${usd(a.budget)}`), cell(gb(a))))
       walk(a.id, depth + 1)
     }
   }
   walk(null, 0)
-  return [table(['Agent', 'State', 'Open messages', 'Spent today (UTC)'], rows)]
+  return [table(['Agent', 'State', 'Open messages', 'Spent today (UTC)', 'Disk'], rows)]
 }
+
+const limit = (id, name, question, old) => el('button', { onclick: () => {
+  const value = parseFloat(prompt(question, old))
+  if (value > 0) act(() => api(`/agents/${id}/limits`, { [name]: value }))
+} }, `Change ${name} limit`)
 
 async function showAgent(id) {
   const [d, agents] = await Promise.all([api('/agents/' + id), api('/agents')])
@@ -130,15 +136,13 @@ async function showAgent(id) {
   return [
     el('h1', {}, d.path),
     el('p', {}, el('span', { className: a.state === 'active' ? '' : 'warn' }, a.state === 'destroyed' ? 'destroyed' : state(a)),
-      a.spent !== undefined && `, spent ${usd(a.spent)} of ${usd(a.budget)} today`),
+      a.spent !== undefined && `, spent ${usd(a.spent)} of ${usd(a.budget)} today, disk ${gb(a)}`),
     a.state !== 'destroyed' && el('div', { className: 'row' },
       a.state === 'stopped'
         ? el('button', { onclick: () => act(() => api(`/agents/${id}/start`, {})) }, 'Start')
         : el('button', { onclick: () => act(() => api(`/agents/${id}/stop`, {})) }, 'Stop'),
-      el('button', { onclick: () => {
-        const budget = parseFloat(prompt('Budget in USD per day, including descendants:', a.budget))
-        if (budget > 0) act(() => api(`/agents/${id}/budget`, { budget }))
-      } }, 'Change budget')),
+      limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
+      limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
     el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
     el('h2', {}, 'Runs'), table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
       cell(link('#r' + r.id, time(r.started_at))), cell(r.outcome || 'running'), cell(String(r.calls)), cell(usd(r.cost))))),

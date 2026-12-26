@@ -34,10 +34,14 @@ pub fn definitions() -> Vec<BetaTool> {
             vec!["name", "brief"],
         ),
         (
-            "set_budget",
-            "Change a child's daily budget. If it ran out, it continues right away.",
-            json!({"name": {"type": "string"}, "daily_budget": {"type": "number", "description": "USD per day."}}),
-            vec!["name", "daily_budget"],
+            "set_limits",
+            "Change a child's daily budget, disk limit or both. If its budget ran out, it continues right away.",
+            json!({
+                "name": {"type": "string"},
+                "daily_budget": {"type": "number", "description": "USD per day, including its own children."},
+                "disk": {"type": "number", "description": "GB for its home directory and installed packages."},
+            }),
+            vec!["name"],
         ),
         (
             "destroy_agent",
@@ -46,7 +50,7 @@ pub fn definitions() -> Vec<BetaTool> {
             json!({"name": {"type": "string"}}),
             vec!["name"],
         ),
-        ("list_agents", "Show all your descendants with their state, open messages and spending.", json!({}), vec![]),
+        ("list_agents", "Show all your descendants with their state, open messages, spending and disk usage.", json!({}), vec![]),
         (
             "post_message",
             "Post a message to your parent or a child. Wakes it, and starts it again if it was stopped. \
@@ -105,9 +109,10 @@ struct CreateAgent {
 }
 
 #[derive(Deserialize)]
-struct SetBudget {
+struct SetLimits {
     name: String,
-    daily_budget: f64,
+    daily_budget: Option<f64>,
+    disk: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -175,15 +180,22 @@ pub async fn run(hub: &Hub, me: &Agent, tool: &str, input: Value) -> Result<Stri
             ensure!(db.agents()?.len() < hub.cfg.max_agents, "the limit of {} agents is reached", hub.cfg.max_agents);
             let budget = i.daily_budget.unwrap_or(hub.cfg.agent_budget);
             ensure!(budget > 0.0, "daily_budget must be positive");
-            let child = db.agent(db.create_agent(Some(me.id), &i.name, &i.brief, budget)?)?;
+            let child = db.agent(db.create_agent(Some(me.id), &i.name, &i.brief, budget, hub.cfg.agent_disk)?)?;
             docker::ensure(hub, &child).await?;
             Ok(format!("Created {:?} with a budget of ${budget:.2} per day. Post it a message to start it.", i.name))
         }
-        "set_budget" => {
-            let i: SetBudget = parse(input)?;
-            ensure!(i.daily_budget > 0.0, "daily_budget must be positive");
-            db.set_budget(db.child(me.id, &i.name)?.id, i.daily_budget)?;
-            hub.wake.notify_one();
+        "set_limits" => {
+            let i: SetLimits = parse(input)?;
+            let child = db.child(me.id, &i.name)?;
+            ensure!(i.daily_budget.is_some() || i.disk.is_some(), "give a daily_budget or a disk limit");
+            ensure!(i.daily_budget.into_iter().chain(i.disk).all(|x| x > 0.0), "limits must be positive");
+            if let Some(gb) = i.disk {
+                db.set_disk_limit(child.id, gb)?;
+            }
+            if let Some(budget) = i.daily_budget {
+                db.set_budget(child.id, budget)?;
+                hub.wake.notify_one();
+            }
             Ok("Done.".into())
         }
         "destroy_agent" => {
@@ -257,11 +269,13 @@ pub fn overview(hub: &Hub, id: i64) -> Result<String> {
             None => "never ran".into(),
         };
         lines.push(format!(
-            "{}: {state}, {} open messages, ${:.2} of ${:.2} spent today, {last}",
+            "{}: {state}, {} open messages, ${:.2} of ${:.2} spent today, {:.2} of {} GB disk, {last}",
             hub.db.path(a.id)?[above..].join("/"),
             hub.db.open_count(a.id)?,
             hub.db.spent_today(a.id)?,
             a.budget,
+            hub.disk_used(a.id),
+            a.disk_limit,
         ));
     }
     Ok(lines.join("\n"))

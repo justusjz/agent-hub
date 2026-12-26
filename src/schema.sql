@@ -4,6 +4,8 @@ CREATE TABLE IF NOT EXISTS agents (
   name TEXT NOT NULL,
   brief TEXT NOT NULL,
   budget REAL NOT NULL,                         -- USD per UTC day, including descendants
+  disk_limit REAL NOT NULL,                     -- GB, home directory and container
+  disk_mark INTEGER NOT NULL DEFAULT 0,         -- 0: fine, 1: warned, else: bytes when last stopped
   state TEXT NOT NULL DEFAULT 'active',         -- active | stopped | destroyed
   failures INTEGER NOT NULL DEFAULT 0,          -- consecutive failed runs
   retry_at INTEGER,                             -- wake at this time even without new messages

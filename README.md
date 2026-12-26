@@ -18,7 +18,7 @@ schedules or servers, is code the agents write themselves.
   agents: cron jobs, scripts on other machines, outside services, other hubs.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have ten tools: `bash`, `create_agent`, `set_budget`,
+containers through the Docker socket. Agents have ten tools: `bash`, `create_agent`, `set_limits`,
 `destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_webhook` and `delete_webhook`.
 
@@ -44,13 +44,16 @@ The default model, Claude Opus 5.6, requires 30-day data retention in your Anthr
 | A run fails | Repeats it after 1 and 4 minutes, then stops the agent and tells its parent |
 | Root is stopped | Tells you. Post it a message to start it again |
 | A daily budget is used up | Pauses that agent and everything below it until 00:00 UTC, and tells its parent |
+| An agent uses 80% of its disk limit | Tells the agent |
+| It uses more than the limit | Stops the agent and its container, and tells its parent |
+| The machine's disk is almost full | Stops whichever agent is writing a lot, and tells you |
 | The model API fails | Everyone retries every 5 minutes, and you are told once |
 | The context is nearly full | The agent saves its state and continues in a fresh run |
 | The hub restarts | Interrupted runs are repeated from the beginning |
 
 A repeated run sees its unfinished messages again, so an action from the first attempt can happen twice.
 
-The *Agents* page shows every message, run and command, and lets you stop agents or change budgets.
+The *Agents* page shows every message, run and command, and lets you stop agents or change limits.
 Budgets are checked before each model call, so agents running at that moment can exceed them slightly.
 They are calculated from list prices. Also set a spend limit in the Anthropic Console.
 
@@ -77,7 +80,8 @@ What agents build on other machines is not part of this. They have to copy what 
 - Agents have full internet access, and can reach each other's network ports and the machine itself.
   Use a machine without cloud permissions attached to it.
 - Everything an agent reads can try to manipulate it. Only give it credentials whose misuse you can live with.
-- The disk space of agents is not limited yet.
+- Disk limits (10 GB per agent) are checked every minute, and the machine's free space every 5 seconds.
+  That stops accidents, not an agent that fills the disk on purpose.
 
 ## Second hub
 
@@ -92,6 +96,7 @@ that owns it. Its root then reports there instead of to a human, and creates a w
 | `src/agent.rs` | One run: what the agent sees, and the model loop |
 | `src/tools.rs` | The tools |
 | `src/docker.rs` | Containers and running commands in them |
+| `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
 | `src/web.rs`, `ui/` | Web UI and webhooks |
 | `src/prompt.md` | What every agent is told. **Behavior is mostly changed here** |
