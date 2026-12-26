@@ -9,7 +9,9 @@ schedules or servers, is code the agents write themselves.
 ## The whole model
 
 - **An agent** is a directory, an Arch Linux container and a place in the tree. It remembers nothing
-  between runs except its files, above all `MEMORY.md`.
+  between runs except its files: a short `MEMORY.md` that it always sees, notes that it looks up, and a
+  log of every run. After every 20 runs it dreams: it goes through the logs and puts its
+  memory in order.
 - **A message** goes from an agent to its parent, a child or an inbox. It has a number and can refer to others.
   You are root's parent.
 - **A run** starts when an agent has new messages and ends when it has nothing left to do.
@@ -65,8 +67,9 @@ They are calculated from list prices. Also set a spend limit in the Anthropic Co
 ## Files
 
 ```
-$DATA_DIR/hub.db                            agents, messages, runs
+$DATA_DIR/hub.db                            agents, messages, costs
 $DATA_DIR/agents/root/home                  root's home directory
+$DATA_DIR/agents/root/logs                  one text file for each run
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
 ```
@@ -101,10 +104,12 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/agent.rs` | One run: what the agent sees, and the model loop |
 | `src/tools.rs` | The tools |
 | `src/docker.rs` | Containers and running commands in them |
+| `src/log.rs` | Log files |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
 | `src/web.rs`, `ui/` | Web UI and the URLs of inboxes |
 | `src/prompt.md` | What every agent is told. **Behavior is mostly changed here** |
+| `src/dream.md` | What an agent is told when it dreams |
 
 Tests: `cargo test`, and `tests/e2e.py`, which runs everything against a scripted model:
 

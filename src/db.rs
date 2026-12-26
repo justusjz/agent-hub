@@ -1,6 +1,6 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;
 use std::{path::Path, sync::Mutex};
@@ -98,7 +98,7 @@ fn inbox(r: &Row) -> rusqlite::Result<Inbox> {
     Ok(Inbox { token: r.get(0)?, agent_id: r.get(1)?, name: r.get(2)?, description: r.get(3)? })
 }
 
-/// Inboxes used to be called webhooks.
+/// Brings the database of an older version up to date. Inboxes used to be called webhooks.
 fn migrate(db: &Connection) -> Result<()> {
     if db.table_exists(None, "webhooks")? {
         db.execute_batch(
@@ -109,6 +109,9 @@ fn migrate(db: &Connection) -> Result<()> {
              UPDATE messages SET via = 'inbox:' || substr(via, 9) WHERE via LIKE 'webhook:%';
              COMMIT;",
         )?;
+    }
+    if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "dreamed")? {
+        db.execute_batch("ALTER TABLE agents ADD COLUMN dreamed INTEGER NOT NULL DEFAULT 0")?;
     }
     Ok(())
 }
@@ -453,8 +456,23 @@ impl Db {
         Ok(self.query(sql, [agent], |r| Ok((r.get(0)?, r.get(1)?)))?.pop())
     }
 
-    pub fn event(&self, run: i64, kind: &str, body: &str) -> Result<()> {
-        self.exec("INSERT INTO events (run_id, at, kind, body) VALUES (?1, ?2, ?3, ?4)", params![run, now(), kind, body])?;
+    /// (agent, start time)
+    pub fn run(&self, run: i64) -> Result<(i64, i64)> {
+        let found = self.query("SELECT agent_id, started_at FROM runs WHERE id = ?1", [run], |r| Ok((r.get(0)?, r.get(1)?)))?.pop();
+        found.with_context(|| format!("no run {run}"))
+    }
+
+    /// The last run before the agent's last dream (0: never), and how many it completed since,
+    /// without the dream itself.
+    pub fn since_dream(&self, agent: i64) -> Result<(i64, i64)> {
+        let sql = "SELECT dreamed, (SELECT count(*) FROM runs WHERE agent_id = a.id AND id > dreamed AND outcome = 'done')
+                   FROM agents a WHERE id = ?1";
+        let (last, runs): (i64, i64) = self.query(sql, [agent], |r| Ok((r.get(0)?, r.get(1)?)))?[0];
+        Ok((last, (runs - i64::from(last > 0)).max(0)))
+    }
+
+    pub fn set_dreamed(&self, agent: i64, run: i64) -> Result<()> {
+        self.exec("UPDATE agents SET dreamed = ?2 WHERE id = ?1", [agent, run])?;
         Ok(())
     }
 
@@ -489,16 +507,6 @@ impl Db {
                 }))
             },
         )
-    }
-
-    pub fn events(&self, run: i64) -> Result<Vec<serde_json::Value>> {
-        self.query("SELECT at, kind, body FROM events WHERE run_id = ?1 ORDER BY id", [run], |r| {
-            let body: String = r.get(2)?;
-            Ok(serde_json::json!({
-                "at": r.get::<_, i64>(0)?, "kind": r.get::<_, String>(1)?,
-                "body": serde_json::from_str::<serde_json::Value>(&body).unwrap_or(body.into()),
-            }))
-        })
     }
 }
 
@@ -637,7 +645,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -651,6 +659,7 @@ mod tests {
         drop(db);
         for _ in 0..2 {
             let db = Db::open(&path).unwrap();
+            assert_eq!(db.since_dream(1).unwrap(), (0, 0));
             assert_eq!(db.inbox("t").unwrap().unwrap().name, "ci");
             assert_eq!(db.search(1, "", &[], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
         }

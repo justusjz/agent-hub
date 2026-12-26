@@ -155,20 +155,14 @@ async function showAgent(id) {
 }
 
 async function showRun(id) {
-  const out = []
-  for (const e of await api('/runs/' + id)) {
-    for (const b of [].concat(e.body)) {
-      const text = b.type === 'text' ? b.text
-        : b.type === 'thinking' ? b.thinking
-        : b.type === 'tool_use' ? (b.name === 'bash' ? '$ ' + b.input.command + (b.input.agent ? `\n(in ${b.input.agent})` : '') : `${b.name} ${JSON.stringify(b.input, null, 2)}`)
-        : b.type === 'tool_result' ? [].concat(b.content).map(c => c.text ?? c).join('\n')
-        : JSON.stringify(b)
-      if (!text) continue
-      out.push(el('div', { className: 'meta' }, el('span', {}, time(e.at)), el('span', { className: b.is_error ? 'warn' : '' },
-        b.type === 'text' ? (e.kind === 'input' ? 'to the agent' : 'agent') : b.type.replace('_', ' '))), el('pre', {}, text))
-    }
-  }
-  return [el('h1', {}, 'Run ' + id), ...out]
+  const { log } = await api('/runs/' + id)
+  const out = [el('h1', {}, 'Run ' + id)]
+  if (!log) return [...out, el('p', { className: 'dim' }, 'This run has no log.')]
+  // Titles look like "=== 12:34:56 bash ===". Times are UTC.
+  const parts = log.split(/^=== (\d\d:\d\d:\d\d .*) ===$/m)
+  for (let i = 1; i < parts.length; i += 2)
+    out.push(el('div', { className: 'meta' }, el('span', { className: parts[i].endsWith(' error') ? 'warn' : '' }, parts[i])), el('pre', {}, parts[i + 1].trim()))
+  return out
 }
 
 // --- navigation and refresh ---

@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod disk;
 mod docker;
+mod log;
 mod tools;
 mod web;
 
@@ -27,6 +28,9 @@ const ROOT_BRIEF: &str = "You are the human's assistant and the head of all othe
 
 /// Nobody can fill an agent's inboxes with more unread messages than this.
 const MAX_UNREAD: i64 = 100;
+
+/// Bytes of MEMORY.md from which on the agent dreams sooner.
+const LONG_MEMORY: usize = 20_000;
 
 /// A run that fails this many times in a row stops the agent.
 const MAX_FAILURES: i64 = 3;
@@ -205,22 +209,45 @@ impl Hub {
                 }
             }
         }
-        self.commit(a).await;
+        let memory = self.commit(a).await;
+        if self.db.last_run(a.id)?.is_some_and(|(outcome, _)| outcome == "done") {
+            self.maybe_dream(a, run, memory)?;
+        }
         Ok(())
     }
 
-    /// Keeps a history of the agent's notes. Runs in the container, because git executes hooks
+    /// Now and then, an idle agent dreams: a run just for putting its memory in order.
+    fn maybe_dream(&self, a: &Agent, run: i64, memory: usize) -> Result<()> {
+        let (last, runs) = self.db.since_dream(a.id)?;
+        let every = self.cfg.dream_runs;
+        // With a long memory it dreams sooner, but not again right after a dream.
+        let due = runs >= every || (memory > LONG_MEMORY && runs >= (every + 3) / 4);
+        if every == 0 || !due || self.db.undelivered(a.id)? > 0 {
+            return Ok(());
+        }
+        let since = if last == 0 { "the beginning".into() } else { log::name(last, self.db.run(last)?.1) };
+        let text = include_str!("dream.md")
+            .replace("{runs}", &runs.to_string())
+            .replace("{since}", &since)
+            .replace("{size}", &format!("{:.1}", memory as f64 / 1000.0));
+        self.db.set_dreamed(a.id, run)?;
+        self.post(From::Hub, Some(a.id), &text, &[]).map(drop)
+    }
+
+    /// Returns the size of MEMORY.md, and keeps a history of the agent's notes. Runs in the container, because git executes hooks
     /// and settings from the repository, which belongs to the agent.
-    async fn commit(&self, a: &Agent) {
+    async fn commit(&self, a: &Agent) -> usize {
         let script = "export GIT_DIR=~/.history GIT_WORK_TREE=~
             [ -d $GIT_DIR ] || git init -q
             for f in MEMORY.md notes scripts; do [ -e $f ] && git add -A -- $f; done
-            git diff --cached --quiet || git -c user.name=hub -c user.email=hub@localhost commit -qm run";
+            git diff --cached --quiet || git -c user.name=hub -c user.email=hub@localhost commit -qm run >&2 || exit
+            head -c 10M MEMORY.md 2>/dev/null | wc -c";
         match docker::bash(self, a, script, 60).await {
-            Ok((_, 0)) => {}
+            Ok((out, 0)) => return out.lines().last().and_then(|n| n.trim().parse().ok()).unwrap_or(0),
             Ok((out, code)) => eprintln!("committing notes of agent {}: exit code {code}: {out}", a.id),
             Err(e) => eprintln!("committing notes of agent {}: {e:#}", a.id),
         }
+        0
     }
 
     fn is_running(&self, id: i64) -> bool {

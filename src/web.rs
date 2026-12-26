@@ -3,6 +3,7 @@
 use crate::{
     Hub,
     db::{From, today},
+    docker,
 };
 use axum::{
     Json, Router,
@@ -165,7 +166,9 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
 }
 
 async fn run(State(hub): S, Path(id): Path<i64>) -> Reply {
-    Ok(Json(json!(hub.db.events(id)?)))
+    // A run that ended before it started, for example without budget, has no log.
+    let log = std::fs::read(docker::log_file(&hub, id)?).unwrap_or_default();
+    Ok(Json(json!({"log": String::from_utf8_lossy(&log)})))
 }
 
 async fn stop(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {

@@ -12,6 +12,9 @@ use tokio::{
 /// How much of a command's output an agent sees: this many bytes from each end.
 const KEEP: usize = 15_000;
 
+/// Change this when containers get different mounts or options, so that old ones are replaced.
+const LAYOUT: &str = "agent-hub.layout=2";
+
 fn container(hub: &Hub, id: i64) -> String {
     format!("{}-{id}", hub.cfg.agent_prefix)
 }
@@ -24,12 +27,30 @@ async fn docker(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// `<data>/agents/root/children/<name>/children/...`, each with a `home` next to `children`.
+/// `<data>/agents/root/children/<name>/children/...`, each with `home` and `logs` next to `children`.
 /// Agents only ever get `home` writable, so they cannot replace a directory on this path
 /// with a symlink and have the hub mount something else.
 pub fn dir(hub: &Hub, id: i64) -> Result<PathBuf> {
     let path = hub.db.path(id)?;
     Ok(hub.cfg.data_dir.join("agents").join(path.join("/children/")))
+}
+
+/// Where the log of a run is, also for destroyed agents.
+pub fn log_file(hub: &Hub, run: i64) -> Result<PathBuf> {
+    let (agent, started_at) = hub.db.run(run)?;
+    let file = PathBuf::from("logs").join(crate::log::name(run, started_at));
+    // A destroyed directory contains the descendants that were destroyed together with it.
+    let (mut next, mut below) = (Some(agent), PathBuf::new());
+    while let Some(id) = next {
+        let a = hub.db.agent(id)?;
+        let path = hub.cfg.data_dir.join("destroyed").join(format!("{id}-{}", a.name)).join(&below).join(&file);
+        if path.exists() {
+            return Ok(path);
+        }
+        below = PathBuf::from("children").join(a.name).join(below);
+        next = a.parent_id;
+    }
+    Ok(dir(hub, agent)?.join(file))
 }
 
 /// Makes sure the agent's container exists and runs.
@@ -46,13 +67,14 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
         Err(e) => return Err(e),
     }
     let dir = dir(hub, agent.id)?;
-    let (home, children) = (dir.join("home"), dir.join("children"));
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(&children)?;
+    let (home, children, logs) = (dir.join("home"), dir.join("children"), dir.join("logs"));
+    for d in [&home, &children, &logs] {
+        std::fs::create_dir_all(d)?;
+    }
     let c = &hub.cfg;
     let mut args: Vec<String> = [
         "run", "-d", "--init", "--restart", "unless-stopped", "--name", &name, "--hostname", &agent.name,
-        "--label", "agent-hub", "--network", &c.agent_network,
+        "--label", "agent-hub", "--label", LAYOUT, "--network", &c.agent_network,
         "--memory", &c.agent_memory, "--cpus", &c.agent_cpus, "--pids-limit", "1024",
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
     ]
@@ -64,6 +86,7 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
     }
     args.extend(["-v".into(), format!("{}:/home/agent", home.display())]);
     args.extend(["-v".into(), format!("{}:/home/agent/children:ro", children.display())]);
+    args.extend(["-v".into(), format!("{}:/home/agent/logs:ro", logs.display())]);
     args.push(c.agent_image.clone());
     docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
 }
@@ -90,10 +113,13 @@ pub async fn update(hub: &Hub) -> Result<()> {
     if let Err(e) = docker(&["pull", "-q", &hub.cfg.agent_image]).await {
         eprintln!("using the local agent image: {e:#}");
     }
+    let (label, layout) = LAYOUT.split_once('=').unwrap();
     let image = docker(&["image", "inspect", "-f", "{{.Id}}", &hub.cfg.agent_image]).await?;
+    let wanted = format!("{image} {layout}");
+    let format = format!("{{{{.Image}}}} {{{{index .Config.Labels \"{label}\"}}}}");
     for a in hub.db.agents()? {
         let name = container(hub, a.id);
-        if docker(&["inspect", "-f", "{{.Image}}", &name]).await.is_ok_and(|used| used != image) {
+        if docker(&["inspect", "-f", &format, &name]).await.is_ok_and(|used| used != wanted) {
             docker(&["rm", "-f", &name]).await?;
         }
     }

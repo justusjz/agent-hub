@@ -1,12 +1,13 @@
 //! One run of an agent: from being woken to having nothing left to say.
 
-use crate::{Hub, db::Agent, docker, tools};
+use crate::{Hub, db::Agent, docker, log::Log, tools};
 use anthropic::{
     ApiErrorKind, CallError,
     error::ErrorCode,
     types::beta::messages::{
         BetaCacheControl, BetaContentBlock, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam, BetaMessage,
-        BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaTextBlockParam, MessageCreateParams,
+        BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaTextBlockParam, BetaThinkingConfigAdaptive,
+        BetaThinkingDisplayMode, MessageCreateParams,
     },
 };
 use anyhow::{Result, anyhow};
@@ -35,13 +36,16 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
     }
     docker::ensure(&hub, &me).await?;
     let first = context(&hub, &me).await?;
-    log(&hub, run, "input", &[BetaContentBlockParam::text(&first)])?;
+    let log = Log::create(&hub, me.id, run)?;
+    log.add("hub", &[BetaContentBlockParam::text(&first)])?;
 
     let effort: BetaEffortLevel = serde_json::from_value(hub.cfg.effort.clone().into())?;
     let mut params = MessageCreateParams::new(&hub.cfg.model, [BetaMessageParam::user(first)], MAX_TOKENS)
         // The first breakpoint is shared by all agents, the second one moves along with the run.
         .system([BetaTextBlockParam::new(SYSTEM).cache_control(BetaCacheControl::ephemeral())])
         .cache_control(BetaCacheControl::ephemeral())
+        // Summaries of its thoughts are for the log. Without this, they are empty.
+        .thinking(BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized))
         .output_config(BetaOutputConfig::new().effort(effort));
     for tool in tools::definitions() {
         params = params.add_tool(tool);
@@ -63,7 +67,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             Err(e) => return Err(e.into()),
         };
         let used = record(&hub, &me, run, &reply)?;
-        log(&hub, run, "output", &reply.content)?;
+        log.add("agent", &reply.content)?;
         // The API sends empty text blocks but does not accept them.
         reply.content.retain(|b| !matches!(b, BetaContentBlock::Text(t) if t.text.is_empty()));
 
@@ -121,7 +125,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
                  run by replying without a tool call. You will be woken again right away with a fresh context.",
             ));
         }
-        log(&hub, run, "input", &next)?;
+        log.add("hub", &next)?;
         params = params.add_message(BetaMessageParam::user(next));
     }
 }
@@ -130,7 +134,10 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 async fn context(hub: &Hub, me: &Agent) -> Result<String> {
     let db = &hub.db;
     // Read inside the container: on the host, MEMORY.md could be a symlink to the hub's own files.
-    let (memory, _) = docker::bash(hub, me, "head -c 100000 MEMORY.md 2>/dev/null", 20).await?;
+    let script = "head -c 10M MEMORY.md 2>/dev/null | wc -c; head -c 30000 MEMORY.md 2>/dev/null";
+    let (out, _) = docker::bash(hub, me, script, 20).await?;
+    let (size, memory) = out.split_once('\n').unwrap_or(("0", ""));
+    let size: usize = size.trim().parse().unwrap_or(0);
     let mut s = format!("It is {}.\n\n", crate::time(crate::db::now()));
     s += &match me.parent_id {
         Some(p) => format!("You are {:?}. Your parent is {:?}.\n", db.path(me.id)?.join("/"), db.agent(p)?.name),
@@ -150,6 +157,9 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
     s += &format!("\n<brief>\n{}\n</brief>\n", me.brief);
     let memory = if memory.trim().is_empty() { "(empty)" } else { memory.trim_end() };
     s += &format!("\n<memory file=\"~/MEMORY.md\">\n{memory}\n</memory>\n");
+    if size > 30_000 {
+        s += &format!("[hub] MEMORY.md has {size} bytes, but you only see the first 30000. Move details to ~/notes/ now.\n");
+    }
     let children = tools::overview(hub, me.id)?;
     if !children.is_empty() {
         s += &format!("\n<descendants>\n{children}\n</descendants>\n");
@@ -172,10 +182,6 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
         s += "(none)\n";
     }
     Ok(s)
-}
-
-fn log(hub: &Hub, run: i64, kind: &str, blocks: &impl serde::Serialize) -> Result<()> {
-    hub.db.event(run, kind, &serde_json::to_string(blocks)?)
 }
 
 /// Saves what the call cost. Returns the size of the context so far, in tokens.

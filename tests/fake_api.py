@@ -10,6 +10,8 @@ requests, problems, lock = [], [], threading.Lock()
 
 def check(r):
     m = r["messages"]
+    if r["thinking"] != {"type": "adaptive", "display": "summarized"}:
+        problems.append("no readable thinking")
     if json.dumps(r).count('"cache_control": {') > 4:
         problems.append("more than 4 cache breakpoints")
     for a, b in zip(m, m[1:]):
@@ -67,7 +69,7 @@ class Handler(BaseHTTPRequestHandler):
             if "error" in turn:
                 return self.reply(turn["error"], {"type": "error", "error": {"type": "invalid_request_error", "message": "scripted error"}})
             stop, tokens, turn = turn.get("stop", stop), turn.get("tokens", tokens), turn.get("do", [])
-        content = [{"type": "thinking", "thinking": "", "signature": f"sig{n}"}]
+        content = [{"type": "thinking", "thinking": "a thought", "signature": f"sig{n}"}]
         content += [{"type": "tool_use", "id": f"toolu_{n}_{i}", "name": t, "input": x} for i, (t, x) in enumerate(turn)]
         if turn:
             stop = "tool_use"

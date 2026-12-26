@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS agents (
   failures INTEGER NOT NULL DEFAULT 0,          -- consecutive failed runs
   retry_at INTEGER,                             -- wake at this time even without new messages
   budget_notice INTEGER NOT NULL DEFAULT 0,     -- start of the day of the last budget notice
+  dreamed INTEGER NOT NULL DEFAULT 0,           -- the last run before the last dream
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_names ON agents(parent_id, name) WHERE state != 'destroyed';
@@ -36,7 +37,7 @@ CREATE TABLE IF NOT EXISTS inboxes (            -- besides those that every agen
   UNIQUE (agent_id, name)
 );
 
-CREATE TABLE IF NOT EXISTS runs (
+CREATE TABLE IF NOT EXISTS runs (               -- what happened in them is in the log files
   id INTEGER PRIMARY KEY,
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   started_at INTEGER NOT NULL,
@@ -44,15 +45,6 @@ CREATE TABLE IF NOT EXISTS runs (
   outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS agent_runs ON runs(agent_id);
-
-CREATE TABLE IF NOT EXISTS events (             -- what happened in a run, for debugging
-  id INTEGER PRIMARY KEY,
-  run_id INTEGER NOT NULL REFERENCES runs(id),
-  at INTEGER NOT NULL,
-  kind TEXT NOT NULL,                           -- input | output
-  body TEXT NOT NULL                            -- JSON content blocks
-);
-CREATE INDEX IF NOT EXISTS run_events ON events(run_id);
 
 CREATE TABLE IF NOT EXISTS calls (              -- one row per model call, for budgets
   id INTEGER PRIMARY KEY,
