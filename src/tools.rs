@@ -17,7 +17,8 @@ pub fn definitions() -> Vec<BetaTool> {
             "bash",
             "Run a bash script in your container, or in the container of a descendant. Every call starts a new shell \
              in the home directory. Returns stdout and stderr together. A command that takes longer than 5 seconds continues \
-             in the background, and you get a message when it ends.",
+             in the background, and you get a message when it ends. Several calls in one reply run at the same time, \
+             so put commands that depend on each other into one call.",
             json!({
                 "command": {"type": "string"},
                 "agent": {"type": "string", "description": "Run in this descendant's container instead of yours, e.g. \"clickup\" or \"clickup/worker\"."},

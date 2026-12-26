@@ -77,12 +77,18 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
         let mut finished = false;
         match reply.stop_reason.clone() {
             Some(BetaStopReason::ToolUse) => {
-                for call in reply.tool_uses() {
-                    let input = serde_json::to_value(&call.input)?;
-                    next.push(match tools::run(&hub, &me, &call.name, input).await {
-                        Ok(text) => call.result(text).into(),
-                        Err(e) => call.error_result(format!("{e:#}")).into(),
+                let calls: Vec<_> = reply.tool_uses().collect();
+                // Commands next to each other run at the same time. Everything else runs in order,
+                // because creating an agent and posting to it often come together.
+                for group in calls.chunk_by(|a, b| a.name == "bash" && b.name == "bash") {
+                    let results = group.iter().map(|call| async {
+                        let input = serde_json::to_value(&call.input)?;
+                        anyhow::Ok(match tools::run(&hub, &me, &call.name, input).await {
+                            Ok(text) => call.result(text).into(),
+                            Err(e) => call.error_result(format!("{e:#}")).into(),
+                        })
                     });
+                    next.extend(futures_util::future::try_join_all(results).await?);
                 }
                 params = params.add_message(reply);
             }

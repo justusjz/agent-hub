@@ -16,6 +16,7 @@ dependencies = [
  "anyhow",
  "axum",
  "chrono",
+ "futures-util",
  "rand",
  "reqwest",
  "rusqlite",

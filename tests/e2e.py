@@ -229,6 +229,9 @@ def main():
     human(script([bash("echo first; sleep 8; echo last; exit 4"), bash("sleep 302; true"), bash("sleep 7; uname -n", agent="worker"), ["wait", {}]], [["wait", {}]],
                  [bash("cat /tmp/tasks/*; kill -- -$(cat $(grep -l 'sleep 302' /tmp/tasks/*.sh | sed s/sh$/pid/))"), ["wait", {}]], [["wait", {"timeout": 1}], ["wait", {}]], [FINISH]))
     wait("slow commands move to the background", lambda: outputs("root").count("continues in the background as task") >= 3)
+    log = next(l for l in (http(f"{HUB}/api/runs/{r['id']}")[1]["log"] for r in details("root")["runs"]) if "echo first; sleep 8" in l)
+    start, end = [int(h) * 3600 + int(m) * 60 + int(s) for h, m, s in (re.search(rf"^=== (\d+):(\d+):(\d+) {t} ", log, re.M).groups() for t in ("bash", "result"))]
+    check("several at the same time", (end - start) % 86400 < 12, end - start) # one after another, it would be at least 15 seconds
     tasks = details("root")["tasks"]
     check("which the web UI shows", any("sleep 302" in t["command"] for t in tasks), tasks)
     busy = human("quick question")
