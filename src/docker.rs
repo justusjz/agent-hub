@@ -142,7 +142,28 @@ pub async fn remove(hub: &Hub, agents: &[Agent], dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-/// Runs a bash script in the agent's container. Returns the combined output and exit code.
+/// Runs a program in a container that is already running. Returns its standard output.
+pub async fn exec(hub: &Hub, id: i64, program: &[&str], stdin: &str) -> Result<String> {
+    let mut child = Command::new("docker")
+        .args(["exec", "-i", &container(hub, id)])
+        .args(program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting docker")?;
+    let mut pipe = child.stdin.take().unwrap();
+    let write = async move { pipe.write_all(stdin.as_bytes()).await.ok() }; // and closes it
+    let (_, out) = tokio::join!(write, child.wait_with_output());
+    let out = out?;
+    if !out.status.success() {
+        bail!("docker exec: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into())
+}
+
+/// Runs a short bash script for the hub in the agent's container. Returns the combined output and exit code.
 pub async fn bash(hub: &Hub, agent: &Agent, script: &str, secs: u64) -> Result<(String, i32)> {
     ensure(hub, agent).await?;
     // The script goes through stdin because a single argument is limited to 128 KB.

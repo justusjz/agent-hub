@@ -6,6 +6,7 @@ mod db;
 mod disk;
 mod docker;
 mod log;
+mod task;
 mod tools;
 mod web;
 
@@ -17,11 +18,15 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::{sync::Notify, task::AbortHandle, time::sleep};
+use tokio::{
+    sync::Notify,
+    task::AbortHandle,
+    time::{Instant, sleep, timeout_at},
+};
 
 const ROOT_BRIEF: &str = "You are the human's assistant and the head of all other agents. Understand what the human \
     wants, get it done, mostly by delegating to children, and keep the human informed about what matters.";
@@ -43,6 +48,10 @@ pub struct Hub {
     /// Something changed that may allow an agent to run or a message to be sent.
     wake: Notify,
     outbox: Notify,
+    /// An agent got a message.
+    posted: Notify,
+    /// Agents that wait in the middle of a run.
+    waiting: AtomicUsize,
     running: Mutex<HashMap<i64, AbortHandle>>,
     /// Bytes used by each agent when last measured.
     disk: Mutex<HashMap<i64, u64>>,
@@ -65,6 +74,8 @@ async fn main() -> Result<()> {
         http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
         wake: Notify::new(),
         outbox: Notify::new(),
+        posted: Notify::new(),
+        waiting: 0.into(),
         running: Default::default(),
         disk: Default::default(),
         docker_lock: Default::default(),
@@ -79,6 +90,9 @@ async fn main() -> Result<()> {
         if let Err(e) = docker::ensure(&hub, &a).await {
             eprintln!("container of agent {}: {e:#}", a.id);
         }
+    }
+    for t in hub.db.tasks(None)? {
+        tokio::spawn(task::watch(hub.clone(), t));
     }
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
@@ -106,11 +120,33 @@ impl Hub {
                 if from_above {
                     self.db.activate(to)?;
                 }
+                self.posted.notify_waiters();
                 self.wake.notify_one();
             }
             None => self.outbox.notify_one(),
         }
         Ok(id)
+    }
+
+    /// Returns false if there was none in time.
+    async fn wait_for_message(&self, agent: i64, secs: u64) -> Result<bool> {
+        // An agent that waits must not keep others from running.
+        self.waiting.fetch_add(1, Ordering::Relaxed);
+        let _back = Defer(|| {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        });
+        self.wake.notify_one();
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let mut posted = std::pin::pin!(self.posted.notified());
+            posted.as_mut().enable(); // from here on, no message is missed
+            if self.db.undelivered(agent)? > 0 {
+                return Ok(true);
+            }
+            if timeout_at(end, posted).await.is_err() {
+                return Ok(false);
+            }
+        }
     }
 
     fn post_to_inbox(&self, inbox: &Inbox, sender: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
@@ -124,7 +160,7 @@ impl Hub {
             match self.db.runnable() {
                 Ok(agents) => {
                     for a in agents {
-                        let running = self.running.lock().unwrap().len();
+                        let running = self.running.lock().unwrap().len().saturating_sub(self.waiting.load(Ordering::Relaxed));
                         // The root agent never waits, so that the human gets an answer.
                         let may_run = !self.is_running(a.id) && (a.parent_id.is_none() || running < self.cfg.max_runs);
                         if may_run && let Err(e) = self.clone().start(a) {
@@ -167,6 +203,7 @@ impl Hub {
             Ok(Outcome::Done) => {
                 self.db.end_run(run, "done")?;
                 self.db.reset_failures(a.id)?;
+                self.db.finish_task_messages(a.id)?;
                 self.api_down.store(false, Ordering::Relaxed);
             }
             Ok(Outcome::ContextFull) => {
@@ -361,6 +398,15 @@ impl Hub {
             m.id,
             time(m.created_at),
         ))
+    }
+}
+
+/// Runs the function when dropped, also if the task around it is aborted.
+struct Defer<F: Fn()>(F);
+
+impl<F: Fn()> Drop for Defer<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 

@@ -14,6 +14,8 @@ schedules or servers, is code the agents write themselves.
   memory in order.
 - **A message** goes from an agent to its parent, a child or an inbox. It has a number and can refer to others.
   You are root's parent.
+- **A task** is a command that takes longer than 5 seconds. It continues in the background, and its end
+  is a message. So an agent is never busy with waiting and always notices new messages.
 - **A run** starts when an agent has new messages and ends when it has nothing left to do.
   Messages that arrive meanwhile are shown to it between two steps.
 - **An inbox** is a URL that turns everything posted to it into a message to one agent. Agents create
@@ -25,7 +27,7 @@ only carry requests and information. Messages between parent and child don't nee
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have ten tools: `bash`, `create_agent`, `set_limits`,
+containers through the Docker socket. Agents have eleven tools: `bash`, `wait`, `create_agent`, `set_limits`,
 `destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_inbox` and `delete_inbox`.
 
@@ -103,7 +105,8 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/main.rs` | When agents run, what happens after a run, outgoing messages |
 | `src/agent.rs` | One run: what the agent sees, and the model loop |
 | `src/tools.rs` | The tools |
-| `src/docker.rs` | Containers and running commands in them |
+| `src/docker.rs` | Containers |
+| `src/task.rs`, `src/task.sh` | Commands of agents, which move to the background after 5 seconds |
 | `src/log.rs` | Log files |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |

@@ -38,8 +38,20 @@ pub enum From {
     Agent(i64),
     Human,
     Hub,
+    /// A background task that ended.
+    Task(i64),
     /// Someone who has the URL of this inbox. The sender is only known if it used `post_message`.
     Inbox { name: String, sender: Option<i64> },
+}
+
+/// A command that is still running.
+#[derive(Clone, Debug, Serialize)]
+pub struct Task {
+    pub id: i64,
+    pub agent_id: i64,
+    pub place_id: i64,
+    pub command: String,
+    pub started_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -214,6 +226,7 @@ impl Db {
             &format!("{TREE} UPDATE messages SET handled_at = ?2 WHERE handled_at IS NULL AND to_id IN tree"),
             [id, now()],
         )?;
+        tx.execute(&format!("{TREE} DELETE FROM tasks WHERE agent_id IN tree"), [id])?;
         tx.execute(&format!("{TREE} UPDATE agents SET state = 'destroyed' WHERE id IN tree"), [id])?;
         Ok(tx.commit()?)
     }
@@ -315,6 +328,7 @@ impl Db {
             From::Agent(id) => (Some(id), None),
             From::Human => (None, Some("human".to_string())),
             From::Hub => (None, Some("hub".to_string())),
+            From::Task(id) => (None, Some(format!("task:{id}"))),
             From::Inbox { name, sender } => (sender, Some(format!("inbox:{name}"))),
         };
         let db = self.0.lock().unwrap();
@@ -423,6 +437,39 @@ impl Db {
 
     pub fn inbox(&self, token: &str) -> Result<Option<Inbox>> {
         Ok(self.query("SELECT token, agent_id, name, description FROM inboxes WHERE token = ?1", [token], inbox)?.pop())
+    }
+
+    // --- tasks ---
+
+    pub fn create_task(&self, agent: i64, place: i64, command: &str) -> Result<i64> {
+        let db = self.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO tasks (agent_id, place_id, command, started_at) VALUES (?1, ?2, ?3, ?4)",
+            params![agent, place, command, now()],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// Returns false if it was deleted before.
+    pub fn delete_task(&self, id: i64) -> Result<bool> {
+        Ok(self.exec("DELETE FROM tasks WHERE id = ?1", [id])? > 0)
+    }
+
+    /// The running commands of one agent or of all.
+    pub fn tasks(&self, agent: Option<i64>) -> Result<Vec<Task>> {
+        let sql = "SELECT id, agent_id, place_id, command, started_at FROM tasks WHERE ?1 IS NULL OR agent_id = ?1 ORDER BY id";
+        self.query(sql, [agent], |r| {
+            Ok(Task { id: r.get(0)?, agent_id: r.get(1)?, place_id: r.get(2)?, command: r.get(3)?, started_at: r.get(4)? })
+        })
+    }
+
+    /// After a good run, the agent has dealt with the results of tasks that it was shown.
+    pub fn finish_task_messages(&self, agent: i64) -> Result<()> {
+        self.exec(
+            "UPDATE messages SET handled_at = ?2 WHERE to_id = ?1 AND via LIKE 'task:%' AND delivered_at IS NOT NULL AND handled_at IS NULL",
+            [agent, now()],
+        )?;
+        Ok(())
     }
 
     // --- runs ---
@@ -664,5 +711,23 @@ mod tests {
             assert_eq!(db.search(1, "", &[], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn results_of_tasks_finish_with_the_run() {
+        let (db, root, child, _) = db();
+        let task = db.create_task(child, child, "sleep 9").unwrap();
+        db.create_task(root, child, "true").unwrap();
+        assert_eq!(db.tasks(Some(child)).unwrap().len(), 1);
+        assert!(db.delete_task(task).unwrap() && !db.delete_task(task).unwrap());
+        db.post(From::Task(task), Some(child), "done", &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
+        db.finish_task_messages(child).unwrap();
+        assert_eq!(db.undelivered(child).unwrap(), 2); // not seen yet
+        db.deliver(child, true).unwrap();
+        db.finish_task_messages(child).unwrap();
+        assert_eq!(db.open_count(child).unwrap(), 1);
+        db.destroy(root).unwrap();
+        assert!(db.tasks(None).unwrap().is_empty());
     }
 }

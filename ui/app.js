@@ -146,6 +146,8 @@ async function showAgent(id) {
       limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
       limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
     el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
+    d.tasks.length > 0 && el('h2', {}, 'Running commands'),
+    d.tasks.length > 0 && table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(time(t.started_at)), cell(t.command.slice(0, 200))))),
     d.inboxes.length > 0 && el('h2', {}, 'Inboxes'),
     d.inboxes.length > 0 && table(['Name', 'Description'], d.inboxes.map(i => el('tr', {}, cell(i.name), cell(i.description)))),
     el('h2', {}, 'Runs'), table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},

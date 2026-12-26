@@ -18,7 +18,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_names ON agents(parent_id, name) WHERE s
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   from_id INTEGER REFERENCES agents(id),        -- NULL: see via
-  via TEXT,                                     -- human | hub | inbox:<name>, which can also have a from_id
+  via TEXT,                                     -- human | hub | task:<id> | inbox:<name>, which can also have a from_id
   to_id INTEGER REFERENCES agents(id),          -- NULL: to_url or, without one, the human or PARENT_URL
   to_url TEXT,                                  -- an inbox on another hub
   body TEXT NOT NULL,
@@ -35,6 +35,14 @@ CREATE TABLE IF NOT EXISTS inboxes (            -- besides those that every agen
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   UNIQUE (agent_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS tasks (              -- commands that run right now, deleted when they end
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  place_id INTEGER NOT NULL REFERENCES agents(id), -- in whose container it runs
+  command TEXT NOT NULL,
+  started_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runs (               -- what happened in them is in the log files

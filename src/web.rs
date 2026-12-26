@@ -160,6 +160,7 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "path": hub.db.path(id)?.join("/"),
         "messages": hub.db.agent_messages(id)?,
         "inboxes": hub.db.inboxes(id)?,
+        "tasks": hub.db.tasks(Some(id))?,
         "runs": hub.db.runs(id)?,
         "day": today(),
     })))
@@ -174,6 +175,7 @@ async fn run(State(hub): S, Path(id): Path<i64>) -> Reply {
 async fn stop(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
     hub.db.stop(id)?;
     hub.abort(id);
+    crate::task::kill_all(&hub, id).await?;
     Ok(Json(json!({})))
 }
 

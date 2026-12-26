@@ -98,7 +98,7 @@ def main():
              ["create_inbox", {"name": "ci", "description": "for the build"}]],
             [post("parent", "worker is ready", [-1]), FINISH]),
         "shell": script(
-            [bash("yes | head -c 50000000; echo END"), bash("sleep 60", timeout=2), bash("exit 3"),
+            [bash("yes | head -c 50000000; echo END"), bash("exit 3"),
              bash("nohup sleep 300 >/dev/null 2>&1 & echo started"), bash("cat <<'X'\n'quotes' \"and\" $dollars\nX"),
              bash("id -u; whoami; cat /etc/os-release | head -1; ls /var/run/docker.sock; mount -t tmpfs x /mnt"),
              bash("echo @BIG@ | wc -c")],
@@ -109,7 +109,7 @@ def main():
         "wordy": script({"stop": "max_tokens"}, [FINISH]),
         "evil": script([bash(f"ln -s {DATA}/hub.db MEMORY.md; ln -s / notes; rm -rf children; ls -la")], [FINISH]),
         "hog": script([bash("sleep 3; head -c 45M /dev/urandom >a; sleep 3; head -c 20M /dev/urandom >/b; sleep 100")], [FINISH]),
-        "doomed": script([make("grandchild")], [post("grandchild", "hello"), bash("echo kept >file")], [bash("sleep 300", timeout=400)]),
+        "doomed": script([make("grandchild")], [post("grandchild", "hello"), bash("echo kept >file")], [bash("sleep 301"), ["wait", {}]]),
     }
     first = human(script(
         [make(n, **({"daily_budget": 0.3} if n == "pricey" else {})) for n in children] + [make("Bad Name"), make("worker")],
@@ -129,7 +129,7 @@ def main():
     wait("shell finishes", lambda: outcomes("shell") == ["done"], 60)
     out = outputs("shell")
     check("long output is clipped", "bytes left out" in out and "END" in out and len(out) < 200000)
-    check("timeouts and exit codes", "killed after 2 seconds" in out and "exit code 3" in out)
+    check("exit codes", "exit code 3" in out)
     check("background jobs do not block", "started" in out)
     check("quoting survives", "'quotes' \"and\" $dollars" in out)
     check("root on Arch, without docker or mounts", "root" in out and "Arch Linux" in out and "No such file" in out and "mount: /mnt" in out, out[-900:])
@@ -225,12 +225,32 @@ def main():
     middle = human("are you there?")
     wait("a message arrives during a run", lambda: "New message:\\n<message id=\\\"#%d" % middle in seen())
 
+    # Commands that take longer continue in the background
+    human(script([bash("echo first; sleep 8; echo last; exit 4"), bash("sleep 302; true"), bash("sleep 7; uname -n", agent="worker"), ["wait", {}]], [["wait", {}]],
+                 [bash("cat /tmp/tasks/*; kill -- -$(cat $(grep -l 'sleep 302' /tmp/tasks/*.sh | sed s/sh$/pid/))"), ["wait", {}]], [["wait", {"timeout": 1}], ["wait", {}]], [FINISH]))
+    wait("slow commands move to the background", lambda: outputs("root").count("continues in the background as task") >= 3)
+    tasks = details("root")["tasks"]
+    check("which the web UI shows", any("sleep 302" in t["command"] for t in tasks), tasks)
+    busy = human("quick question")
+    t0 = time.time()
+    wait("a message ends the waiting", lambda: "A message arrived" in outputs("root") and '#%d' % busy in seen(), 6)
+    results_of = lambda: [m["body"] for m in details("root")["messages"] if (m["via"] or "").startswith("task:")]
+    wait("the end of a task is a message", lambda: any("ended with exit code 4" in b and b.endswith("first\nlast") for b in results_of()))
+    wait("also from a descendant's container", lambda: any('in the container of "root/worker" succeeded' in b and b.endswith("worker") for b in results_of()))
+    wait("a task can be killed", lambda: any("was killed" in b and "sleep 302" in b for b in results_of()))
+    wait("waiting has a limit", lambda: "No message in 1 seconds" in outputs("root") or "nothing is running" in outputs("root"))
+    wait("results finish with the run", lambda: not agents()["root"]["running"] and all(m["handled_at"] for m in details("root")["messages"] if (m["via"] or "").startswith("task:")))
+    before = len(outcomes("root"))
+    human(script([bash("sleep 9; echo late")], [FINISH]))
+    wait("the end of a task wakes the agent", lambda: len(outcomes("root")) >= before + 2 and any(b.endswith("late") for b in results_of()))
+
     # The human answers and stops
     m = told("children are working")
     human("thanks", [m["id"]])
     check("answering finishes a message", told("children are working")["handled_at"])
     http(f"{HUB}/api/agents/{agents()['doomed']['id']}/stop", {})
     wait("a run can be stopped", lambda: outcomes("doomed")[0] == "stopped" and not agents()["doomed"]["running"])
+    wait("with its background tasks", lambda: not details("doomed")["tasks"] and "sleep 301" not in sh("docker", "top", box("doomed")))
     http(f"{HUB}/api/agents/{agents()['doomed']['id']}/start", {})
     wait("and started again", lambda: agents()["doomed"]["running"])
 
@@ -247,12 +267,13 @@ def main():
     history = sh("docker", "exec", box("worker"), "git", "--git-dir", "/home/agent/.history", "log", "--name-only", "--format=%s")
     check("notes are committed, other files are not", "MEMORY.md" in history and "notes/a" in history and "secret" not in history, history)
     worker = box("worker")
-    human(script([bash("sleep 6")], [post("parent", "survived the restart"), FINISH]))
+    human(script([bash("sleep 25; echo outlived the hub")], [["wait", {"timeout": 8}]], [post("parent", "survived the restart"), FINISH]))
     wait("root is busy again", lambda: agents()["root"]["running"])
     time.sleep(1)
     sh("docker", "rm", "-f", worker)
     sh(*COMPOSE, "restart", "-t", "2", "hub")
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
+    wait("background tasks survive it", lambda: any(b.endswith("outlived the hub") for b in results_of()))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
     wait("a new container is set up", lambda: "/setup-ran" in sh("docker", "exec", worker, "ls", "/setup-ran", "/start-ran", check=False))
     check("cron and ssh use the durable home", ":/home/agent:" in sh("docker", "exec", worker, "getent", "passwd", "root"))

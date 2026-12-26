@@ -172,6 +172,10 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
         }
         s += "</inboxes>\n";
     }
+    let tasks = tools::running_tasks(hub, me.id)?;
+    if !tasks.is_empty() {
+        s += &format!("\n<background-tasks>\n{tasks}\n</background-tasks>\n");
+    }
     let open = db.deliver(me.id, false)?;
     s += "\nYour unfinished messages:\n";
     for m in &open {

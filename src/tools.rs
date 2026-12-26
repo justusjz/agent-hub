@@ -9,19 +9,27 @@ use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub fn definitions() -> Vec<BetaTool> {
     let list = [
         (
             "bash",
             "Run a bash script in your container, or in the container of a descendant. Every call starts a new shell \
-             in the home directory. Returns stdout and stderr together. You see no new messages while it runs.",
+             in the home directory. Returns stdout and stderr together. A command that takes longer than 5 seconds continues \
+             in the background, and you get a message when it ends.",
             json!({
                 "command": {"type": "string"},
-                "timeout": {"type": "integer", "description": "Seconds, 1 to 600. Default 120."},
                 "agent": {"type": "string", "description": "Run in this descendant's container instead of yours, e.g. \"clickup\" or \"clickup/worker\"."},
             }),
             vec!["command"],
+        ),
+        (
+            "wait",
+            "Wait until a new message arrives. The end of a background task is one too. If this could take more than a \
+             few minutes, end the run instead: any message wakes you again, and waiting long costs extra.",
+            json!({"timeout": {"type": "integer", "description": "Wait at most this many seconds, up to 3600. Default 3600."}}),
+            vec![],
         ),
         (
             "create_agent",
@@ -101,7 +109,6 @@ pub fn definitions() -> Vec<BetaTool> {
 #[derive(Deserialize)]
 struct Bash {
     command: String,
-    timeout: Option<u64>,
     agent: Option<String>,
 }
 
@@ -122,6 +129,11 @@ struct SetLimits {
 #[derive(Deserialize)]
 struct Name {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct Wait {
+    timeout: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -164,7 +176,7 @@ fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(hub: &Hub, me: &Agent, tool: &str, input: Value) -> Result<String> {
+pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result<String> {
     let db = &hub.db;
     match tool {
         "bash" => {
@@ -173,13 +185,16 @@ pub async fn run(hub: &Hub, me: &Agent, tool: &str, input: Value) -> Result<Stri
             for name in i.agent.iter().flat_map(|path| path.split('/')) {
                 target = db.child(target.id, name)?;
             }
-            let secs = i.timeout.unwrap_or(120).clamp(1, 600);
-            let (out, code) = docker::bash(hub, &target, &i.command, secs).await?;
-            Ok(match code {
-                0 if out.is_empty() => "(no output)".into(),
-                0 => out,
-                124 | 137 => format!("{out}\n[killed after {secs} seconds, or out of memory]"),
-                _ => format!("{out}\n[exit code {code}]"),
+            crate::task::run(hub, me, &target, i.command).await
+        }
+        "wait" => {
+            let i: Wait = parse(input)?;
+            let secs = i.timeout.unwrap_or(3600).clamp(1, 3600);
+            let tasks = running_tasks(hub, me.id)?;
+            ensure!(!tasks.is_empty() || i.timeout.is_some(), "nothing is running, so end the run or set a timeout");
+            Ok(match hub.wait_for_message(me.id, secs).await? {
+                true => "A message arrived.".into(),
+                false => format!("No message in {secs} seconds. Running tasks:\n{}", if tasks.is_empty() { "(none)" } else { &tasks }),
             })
         }
         "create_agent" => {
@@ -286,14 +301,25 @@ async fn post_to_url(hub: &Hub, me: &Agent, p: &Post) -> Result<String> {
     let id = hub.db.post_outside(me.id, &p.to, &p.body, &p.refs)?;
     let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let body = crate::with_numbers(id, &p.refs, &p.body);
-    let script = format!("printf %s {} | curl -sS --fail-with-body -m 30 --data-binary @- {}", quote(&body), quote(&p.to));
-    match docker::bash(hub, me, &script, 40).await {
+    let script = format!("printf %s {} | curl -sS --fail-with-body -m 10 --data-binary @- {}", quote(&body), quote(&p.to));
+    match docker::bash(hub, me, &script, 15).await {
         Ok((out, 0)) => Ok(format!("Posted as #{id}. The other side answered: {out}")),
         result => {
             hub.db.delete_message(id)?;
             bail!("not delivered: {}", result?.0)
         }
     }
+}
+
+/// One line per background task.
+pub fn running_tasks(hub: &Hub, agent: i64) -> Result<String> {
+    let mut lines = vec![];
+    for t in hub.db.tasks(Some(agent))? {
+        let place = if t.place_id == agent { String::new() } else { format!(" in {:?}", hub.db.path(t.place_id)?.join("/")) };
+        let command: String = t.command.chars().take(200).collect();
+        lines.push(format!("task {}{place}, for {} seconds: {command}", t.id, crate::db::now() - t.started_at));
+    }
+    Ok(lines.join("\n"))
 }
 
 /// One line per descendant.
