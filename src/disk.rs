@@ -18,10 +18,12 @@ const RUNAWAY: u64 = 50_000_000;
 pub async fn watch(hub: Arc<Hub>) {
     let mut next = Instant::now();
     let mut told = false;
+    // Sizes when there was last enough space. Growth counts from there, so that slow writers are found too.
+    let mut baseline = HashMap::new();
     loop {
         let low = low_space(&hub);
         if low || Instant::now() >= next {
-            if let Err(e) = check(&hub, low, &mut told).await {
+            if let Err(e) = check(&hub, low, &mut told, &mut baseline).await {
                 eprintln!("checking disk usage: {e:#}");
             }
             next = Instant::now() + Duration::from_secs(hub.cfg.disk_check_seconds);
@@ -41,13 +43,13 @@ fn low_space(hub: &Hub) -> bool {
     })
 }
 
-async fn check(hub: &Hub, low: bool, told: &mut bool) -> Result<()> {
+async fn check(hub: &Hub, low: bool, told: &mut bool, baseline: &mut HashMap<i64, u64>) -> Result<()> {
     let mut sizes = HashMap::new();
     let mut fastest: Option<(u64, Agent)> = None;
     for a in hub.db.agents()? {
         // An agent can disappear while its files are counted.
         let Ok(size) = docker::disk_usage(hub, &a).await else { continue };
-        let before = hub.disk.lock().unwrap().get(&a.id).copied().unwrap_or(0);
+        let before = *baseline.entry(a.id).or_insert(size);
         sizes.insert(a.id, size);
         enforce(hub, &a, size).await?;
         let growth = size.saturating_sub(before);
@@ -55,14 +57,16 @@ async fn check(hub: &Hub, low: bool, told: &mut bool) -> Result<()> {
             fastest = Some((growth, a));
         }
     }
-    *hub.disk.lock().unwrap() = sizes;
+    *hub.disk.lock().unwrap() = sizes.clone();
 
     if !low {
         *told = false;
+        *baseline = sizes;
         return Ok(());
     }
     if let Some((growth, a)) = fastest {
-        let why = format!("the machine's disk is almost full and it had just written {:.2} GB", growth as f64 / GB);
+        let why = format!("the machine's disk is almost full and it has written {:.2} GB since there was enough space", growth as f64 / GB);
+        baseline.insert(a.id, sizes[&a.id]);
         stop(hub, &a, &why).await?;
     }
     if !*told {

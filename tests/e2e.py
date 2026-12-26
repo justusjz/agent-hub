@@ -202,7 +202,7 @@ def main():
     wait("and can answer", lambda: any(m["via"] == "webhook:parent" for m in http(sub + "/api/agents/1")[1]["messages"]))
 
     # The second hub believes that its machine's disk is almost full.
-    http(sub + "/api/messages", {"body": script([bash("head -c 90M /dev/urandom >a; sleep 100")])})
+    http(sub + "/api/messages", {"body": script([bash("for i in 1 2 3 4 5 6 7 8; do head -c 10M /dev/urandom >$i; sleep 1; done; sleep 100")])})
     wait("a runaway is stopped when the machine is full", lambda: http(sub + "/api/agents")[1][0]["state"] == "stopped")
 
     # A message in the middle of a run
@@ -241,6 +241,7 @@ def main():
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
     wait("a new container is set up", lambda: "/setup-ran" in sh("docker", "exec", worker, "ls", "/setup-ran", "/start-ran", check=False))
+    check("cron and ssh use the durable home", ":/home/agent:" in sh("docker", "exec", worker, "getent", "passwd", "root"))
     check("with its cron jobs", "0 0 * * * true" in sh("docker", "exec", worker, "crontab", "-l", check=False))
 
     check("a copy of the database for backups", os.path.getsize(f"{DATA}/backup.db") > 10000)

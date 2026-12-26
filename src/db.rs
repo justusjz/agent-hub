@@ -1,6 +1,6 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Serialize;
 use std::{path::Path, sync::Mutex};
@@ -118,10 +118,13 @@ impl Db {
 
     pub fn create_agent(&self, parent: Option<i64>, name: &str, brief: &str, budget: f64, disk: f64) -> Result<i64> {
         let db = self.0.lock().unwrap();
-        db.execute(
-            "INSERT INTO agents (parent_id, name, brief, budget, disk_limit, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        // The parent may be destroyed while it is creating a child, which must not leave an orphan.
+        let created = db.execute(
+            "INSERT INTO agents (parent_id, name, brief, budget, disk_limit, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE ?1 IS NULL OR EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND state != 'destroyed')",
             params![parent, name, brief, budget, disk, now()],
         )?;
+        ensure!(created == 1, "the parent was destroyed");
         Ok(db.last_insert_rowid())
     }
 
@@ -350,7 +353,12 @@ impl Db {
     // --- webhooks ---
 
     pub fn create_webhook(&self, agent: i64, name: &str, token: &str) -> Result<()> {
-        self.exec("INSERT INTO webhooks (token, agent_id, name) VALUES (?1, ?2, ?3)", params![token, agent, name])?;
+        let created = self.exec(
+            "INSERT INTO webhooks (token, agent_id, name) SELECT ?1, ?2, ?3
+             WHERE EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND state != 'destroyed')",
+            params![token, agent, name],
+        )?;
+        ensure!(created == 1, "the agent was destroyed");
         Ok(())
     }
 
@@ -536,6 +544,9 @@ mod tests {
         assert!(db.child(root, "child").is_err());
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
         assert!(db.webhook("token").unwrap().is_none());
+        // A run that is just being aborted must not leave anything behind.
+        assert!(db.create_agent(Some(child), "orphan", "", 1.0, 1.0).is_err());
+        assert!(db.create_webhook(child, "w", "token").is_err());
         assert!(runnable(&db).is_empty());
         let again = db.create_agent(Some(root), "child", "", 1.0, 1.0).unwrap();
         assert!(db.search(again, "", &[], 10).unwrap().is_empty()); // not the old child's messages

@@ -49,17 +49,20 @@ class Handler(BaseHTTPRequestHandler):
             check(r)
             requests.append(r)
             n = len(requests)
-        first = r["messages"][0]["content"]
-        first = first if isinstance(first, str) else first[0]["text"]
-        open_messages = first.split("Your unfinished messages:")[1]
-        scripts = re.findall(r'<message id="#(\d+)"[^>]*>\nSCRIPT (.*)', open_messages)
-        turn, stop, tokens = [], "end_turn", 1000
-        if scripts:
-            id, script = scripts[-1]
-            script = fill(json.loads(script), int(id))
-            # Replies that were cut off are not in the history, only the hub's remark about them.
-            done = sum(m["role"] == "assistant" for m in r["messages"]) + json.dumps(r).count("cut off and discarded")
-            turn = script[done] if done < len(script) else []
+        # Every reply so far did one turn. New scripts can arrive at any time and are appended.
+        turns = []
+        for m in r["messages"]:
+            if m["role"] == "assistant":
+                turns = turns[1:]
+                continue
+            texts = [m["content"]] if isinstance(m["content"], str) else [c["text"] for c in m["content"] if c["type"] == "text"]
+            for text in texts:
+                if "cut off and discarded" in text:
+                    turns = turns[1:]  # that reply is not in the history
+                found = re.findall(r'<message id="#(\d+)"[^>]*>\nSCRIPT (.*)', text.split("Your unfinished messages:")[-1])
+                for id, script in found[-1:]:
+                    turns = turns + fill(json.loads(script), int(id))
+        turn, stop, tokens = turns[0] if turns else [], "end_turn", 1000
         if isinstance(turn, dict):
             if "error" in turn:
                 return self.reply(turn["error"], {"type": "error", "error": {"type": "invalid_request_error", "message": "scripted error"}})

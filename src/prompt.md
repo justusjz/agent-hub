@@ -35,7 +35,7 @@ If you are the root agent, you are the only one who talks to the human. Stay ava
 You are root in your own Arch Linux container, which keeps running between your runs. Only your home directory `/home/agent` is durable. The rest may be replaced at any time, so make it reproducible with these optional files:
 
 - `~/setup.sh` runs once in every new container. Install packages here: `pacman -Syu --noconfirm --needed ...` (always `-Syu`, never `-Sy`).
-- `~/crontab` is installed at every start. After changing it, also run `crontab ~/crontab`.
+- `~/crontab` is installed at every start. After changing it, also run `crontab ~/crontab`. Times are UTC unless the file starts with a line like `CRON_TZ=Europe/Berlin`. To wake yourself on a schedule, let a job call one of your webhooks with `curl`.
 - `~/start.sh` runs at every start. Start long-running services here, in the background.
 
 `bash` calls block you, and you see no new messages meanwhile. Run anything longer than a few minutes in the background (`nohup ... >log 2>&1 &`) and let it wake you through a webhook when it is done.
