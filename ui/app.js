@@ -130,6 +130,29 @@ const limit = (id, name, question, old) => el('button', { onclick: () => {
   if (value > 0) act(() => api(`/agents/${id}/limits`, { [name]: value }))
 } }, `Change ${name} limit`)
 
+// A dialog, because the page behind it is redrawn all the time.
+const addSecret = (id, path) => {
+  const name = el('input', { placeholder: 'Name, e.g. GITHUB_TOKEN', required: true, autocomplete: 'off', spellcheck: false })
+  // No spell checker, because some browsers send the text to a server for that.
+  const value = el('textarea', { placeholder: 'Value', rows: 5, required: true, autocomplete: 'off', spellcheck: false })
+  const error = el('p', { className: 'warn' })
+  const dialog = el('dialog', {}, el('form', { onsubmit: async e => {
+    e.preventDefault()
+    try {
+      await api(`/agents/${id}/secrets`, { name: name.value.trim(), value: value.value })
+      dialog.close()
+      refresh()
+    } catch (e) { error.textContent = e.message }
+  } },
+    el('h1', {}, 'New secret for ' + path),
+    el('p', { className: 'dim' }, `Stored in the agent's folder ~/secrets. The agent is told the name, and can use the value but does not see it.`),
+    name, value, error,
+    el('div', { className: 'row' }, el('button', {}, 'Save'), el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'))))
+  dialog.onclose = () => dialog.remove()
+  document.body.append(dialog)
+  dialog.showModal()
+}
+
 async function showAgent(id) {
   const [d, agents] = await Promise.all([api('/agents/' + id), api('/agents')])
   const a = agents.find(a => a.id === id) || d.agent
@@ -145,6 +168,11 @@ async function showAgent(id) {
         : el('button', { onclick: () => act(() => api(`/agents/${id}/stop`, {})) }, 'Stop'),
       limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
       limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
+    a.state !== 'destroyed' && el('h2', {}, 'Secrets'),
+    ...(a.state === 'destroyed' ? [] : d.secrets).map(s => el('div', { className: 'meta' }, s, el('button', { className: 'link', onclick: () => {
+      if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
+    } }, 'Delete'))),
+    a.state !== 'destroyed' && el('p', {}, el('button', { onclick: () => addSecret(id, d.path) }, 'Add secret')),
     el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
     d.tasks.length > 0 && el('h2', {}, 'Running commands'),
     d.tasks.length > 0 && table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(time(t.started_at)), cell(t.command.slice(0, 200))))),

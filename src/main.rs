@@ -6,6 +6,7 @@ mod db;
 mod disk;
 mod docker;
 mod log;
+mod secrets;
 mod task;
 mod tools;
 mod web;

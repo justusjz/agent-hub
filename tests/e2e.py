@@ -247,6 +247,29 @@ def main():
     human(script([bash("sleep 9; echo late")], [FINISH]))
     wait("the end of a task wakes the agent", lambda: len(outcomes("root")) >= before + 2 and any(b.endswith("late") for b in results_of()))
 
+    # Secrets are used without being seen
+    value = "s3cr3t-value-0123456789"
+    ids = {n: agents()[n]["id"] for n in ("root", "worker", "evil")}
+    human(script([["share_secret", {"name": "NOPE", "child": "worker"}]], [["wait", {"timeout": 60}]], [["share_secret", {"name": "TOKEN", "child": "worker"}]],
+                 [bash("cat secrets/TOKEN; echo; stat -c %a secrets/TOKEN; wc -c <secrets/TOKEN; cat children/worker/home/secrets/TOKEN; cat secrets/TOKEN | tr 0-9 a-j; echo; cat secrets/TOKEN >&2; sleep 6; cat secrets/TOKEN"), ["wait", {}]],
+                 [bash("cat secrets/TOKEN >MEMORY.md")], [FINISH]))
+    wait("a secret that is not there", lambda: "there is no file ~/secrets/NOPE" in outputs("root"))
+    check("the human stores a secret", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "TOKEN", "value": value + "\n"})[0] == 200)
+    check("bad names are refused", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "../x", "value": value})[0] == 400)
+    wait("the agent is told", lambda: any("~/secrets/TOKEN" in m["body"] for m in details("root")["messages"] if m["via"] == "hub"))
+    wait("commands can use it", lambda: "sdcrdt-value-abcdefghij" in outputs("root"))
+    wait("but the output hides it", lambda: f"[secret TOKEN]\n600\n{len(value)}\n[secret TOKEN]" in outputs("root"))
+    wait("also when a task ends", lambda: any(b.count("[secret TOKEN]") >= 3 for b in results_of()))
+    wait("the child has it", lambda: details("worker")["secrets"] == ["TOKEN"])
+    wait("root is done", lambda: not agents()["root"]["running"])
+    human("what do you remember?")
+    wait("a secret in the memory is hidden too", lambda: '~/MEMORY.md\\">\\n[secret TOKEN]' in seen())
+    sh("docker", "exec", box("evil"), "sh", "-c", f"rm -rf ~/secrets; ln -s {DATA} ~/secrets")
+    check("a symlink reveals nothing", details("evil")["secrets"] == [])
+    check("the value is nowhere else", value not in seen() and not sh("grep", "-rl", "--include=*.db*", "--include=*.txt", value, DATA, check=False))
+    http(f"{HUB}/api/agents/{ids['worker']}/secrets", {"name": "TOKEN"})
+    wait("a secret can be deleted", lambda: details("worker")["secrets"] == [])
+
     # The human answers and stops
     m = told("children are working")
     human("thanks", [m["id"]])

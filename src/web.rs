@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{From, today},
-    docker,
+    docker, secrets,
 };
 use axum::{
     Json, Router,
@@ -51,6 +51,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/agents/{id}/stop", post(stop))
         .route("/agents/{id}/start", post(start))
         .route("/agents/{id}/limits", post(limits))
+        .route("/agents/{id}/secrets", post(secret))
         .route("/runs/{id}", get(run))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
@@ -161,6 +162,7 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "messages": hub.db.agent_messages(id)?,
         "inboxes": hub.db.inboxes(id)?,
         "tasks": hub.db.tasks(Some(id))?,
+        "secrets": secrets::get(&hub, id)?.into_keys().collect::<Vec<_>>(), // never the values
         "runs": hub.db.runs(id)?,
         "day": today(),
     })))
@@ -202,6 +204,22 @@ async fn limits(State(hub): S, Path(id): Path<i64>, Json(l): Json<Limits>) -> Re
         hub.db.set_budget(id, budget)?;
         hub.wake.notify_one();
     }
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Secret {
+    name: String,
+    /// Without one, the secret is deleted.
+    value: Option<String>,
+}
+
+async fn secret(State(hub): S, Path(id): Path<i64>, Json(s): Json<Secret>) -> Reply {
+    let agent = hub.db.agent(id)?;
+    let result = secrets::set(&hub, &agent, &s.name, s.value.as_deref()).await;
+    result.map_err(|e| Error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let what = if s.value.is_some() { "stored a secret for you in" } else { "deleted your secret" };
+    hub.post(From::Hub, Some(id), &format!("The human {what} ~/secrets/{}.", s.name), &[])?;
     Ok(Json(json!({})))
 }
 

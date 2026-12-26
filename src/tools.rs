@@ -59,6 +59,13 @@ pub fn definitions() -> Vec<BetaTool> {
             json!({"name": {"type": "string"}}),
             vec!["name"],
         ),
+        (
+            "share_secret",
+            "Copy a file from your ~/secrets to the ~/secrets of a child, replacing one with the same name. You don't see \
+             the value. The child is not told, so post it a message.",
+            json!({"name": {"type": "string", "description": "The file's name."}, "child": {"type": "string"}}),
+            vec!["name", "child"],
+        ),
         ("list_agents", "Show all your descendants with their state, open messages, spending and disk usage.", json!({}), vec![]),
         (
             "post_message",
@@ -130,6 +137,12 @@ struct SetLimits {
 #[derive(Deserialize)]
 struct Name {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct ShareSecret {
+    name: String,
+    child: String,
 }
 
 #[derive(Deserialize)]
@@ -228,6 +241,11 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             let i: Name = parse(input)?;
             hub.destroy(&db.child(me.id, &i.name)?).await?;
             Ok("Destroyed.".into())
+        }
+        "share_secret" => {
+            let i: ShareSecret = parse(input)?;
+            crate::secrets::share(hub, me, &i.name, &db.child(me.id, &i.child)?).await?;
+            Ok(format!("{:?} now has ~/secrets/{}.", i.child, i.name))
         }
         "list_agents" => {
             let list = overview(hub, me.id)?;

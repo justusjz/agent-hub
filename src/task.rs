@@ -70,6 +70,7 @@ pub async fn watch(hub: Arc<Hub>, task: Task) {
             describe(&status),
             now() - task.started_at
         );
+        let text = crate::secrets::hide(&hub, task.agent_id, text)?;
         hub.post(From::Task(task.id), Some(task.agent_id), text.trim_end(), &[]).map(drop)
     })();
     if let Err(e) = told as Result<()> {

@@ -27,8 +27,8 @@ only carry requests and information. Messages between parent and child don't nee
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have eleven tools: `bash`, `wait`, `create_agent`, `set_limits`,
-`destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
+containers through the Docker socket. Agents have twelve tools: `bash`, `wait`, `create_agent`, `set_limits`,
+`destroy_agent`, `share_secret`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_inbox` and `delete_inbox`.
 
 ## Install
@@ -45,6 +45,15 @@ To update, run `docker compose pull && docker compose up -d`. If there is a new 
 recreates the containers. All other settings are listed in the compose file.
 
 The default model, Claude Opus 5.6, requires 30-day data retention in your Anthropic organization.
+
+## Secrets
+
+Never send passwords or tokens in a message, because messages go to the model provider. Open the page of the
+agent that needs one and press *Add secret*. It becomes a file in that agent's `~/secrets`, and the agent is
+told its name. The hub replaces the values of all secrets in everything the model reads and in the logs.
+
+This prevents accidents. It does not stop an agent that was manipulated: it can use the secret, so it can
+also send it somewhere or print it in another form. Give tokens as few permissions as possible.
 
 ## When something goes wrong
 
@@ -108,6 +117,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/docker.rs` | Containers |
 | `src/task.rs`, `src/task.sh` | Commands of agents, which move to the background after 5 seconds |
 | `src/log.rs` | Log files |
+| `src/secrets.rs` | Storing secrets and hiding them from the model |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
 | `src/web.rs`, `ui/` | Web UI and the URLs of inboxes |

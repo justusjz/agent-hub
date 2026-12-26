@@ -43,3 +43,6 @@ th { font-weight: 500; color: var(--dim); font-size: .85rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--box); border-radius: 6px; padding: .5rem .75rem; margin: .4rem 0; font-size: .85rem; max-height: 30rem; overflow-y: auto; }
 .row { display: flex; gap: .5rem; flex-wrap: wrap; }
 @media (max-width: 36rem) { .message { margin-right: 1rem; } .message.mine { margin-left: 1rem; } }
+dialog { width: min(32rem, 92vw); background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
+dialog form { display: grid; gap: .6rem; }
+dialog p { margin: 0; }

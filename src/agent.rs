@@ -1,6 +1,6 @@
 //! One run of an agent: from being woken to having nothing left to say.
 
-use crate::{Hub, db::Agent, docker, log::Log, tools};
+use crate::{Hub, db::Agent, docker, log::Log, secrets, tools};
 use anthropic::{
     ApiErrorKind, CallError,
     error::ErrorCode,
@@ -35,7 +35,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
         return Ok(Outcome::OverBudget(a));
     }
     docker::ensure(&hub, &me).await?;
-    let first = context(&hub, &me).await?;
+    let first = secrets::hide(&hub, me.id, context(&hub, &me).await?)?;
     let log = Log::create(&hub, me.id, run)?;
     log.add("hub", &[BetaContentBlockParam::text(&first)])?;
 
@@ -84,8 +84,8 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
                     let results = group.iter().map(|call| async {
                         let input = serde_json::to_value(&call.input)?;
                         anyhow::Ok(match tools::run(&hub, &me, &call.name, input).await {
-                            Ok(text) => call.result(text).into(),
-                            Err(e) => call.error_result(format!("{e:#}")).into(),
+                            Ok(text) => call.result(secrets::hide(&hub, me.id, text)?).into(),
+                            Err(e) => call.error_result(secrets::hide(&hub, me.id, format!("{e:#}"))?).into(),
                         })
                     });
                     next.extend(futures_util::future::try_join_all(results).await?);
@@ -119,7 +119,8 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             return Ok(Outcome::Done);
         }
         for m in &new {
-            next.push(BetaContentBlockParam::text(format!("New message:\n{}", hub.render(&me, m)?)));
+            let text = secrets::hide(&hub, me.id, format!("New message:\n{}", hub.render(&me, m)?))?;
+            next.push(BetaContentBlockParam::text(text));
         }
         if used > hub.cfg.context_limit * 5 / 4 {
             return Ok(Outcome::ContextFull);
@@ -169,6 +170,10 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
     let children = tools::overview(hub, me.id)?;
     if !children.is_empty() {
         s += &format!("\n<descendants>\n{children}\n</descendants>\n");
+    }
+    let names = secrets::get(hub, me.id)?.into_keys().collect::<Vec<_>>().join("\n");
+    if !names.is_empty() {
+        s += &format!("\n<secrets folder=\"~/secrets\">\n{names}\n</secrets>\n");
     }
     let inboxes = db.inboxes(me.id)?;
     if !inboxes.is_empty() {
