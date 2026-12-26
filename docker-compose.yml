@@ -2,10 +2,9 @@
 #
 #   ANTHROPIC_API_KEY=sk-ant-...
 #   HUB_DOMAIN=hub.example.com
-#   NTFY_DOMAIN=ntfy.example.com
 #   PASSWORD=...                 at least 16 characters, for the web UI and for ntfy (user "hub")
 #
-# Both domains must point to this machine. To update: docker compose pull && docker compose up -d
+# The domain must point to this machine. To update: docker compose pull && docker compose up -d
 name: agent-hub
 
 services:
@@ -27,7 +26,7 @@ services:
       DATA_DIR: ${DATA_DIR:-/srv/agent-hub}
       AGENT_IMAGE: ghcr.io/justusjz/agent-hub-agent
       NTFY_URL: http://ntfy
-      NTFY_TOPIC: hub
+      NTFY_TOPIC: ntfy-hub # Caddy sends every path that starts with /ntfy- to ntfy
       NTFY_USER: hub
       NTFY_PASSWORD: ${PASSWORD:?}
       # Optional, with their defaults:
@@ -57,7 +56,7 @@ services:
         exec ntfy serve
     environment:
       NTFY_PASSWORD: ${PASSWORD:?}
-      NTFY_BASE_URL: https://${NTFY_DOMAIN:?}
+      NTFY_BASE_URL: https://${HUB_DOMAIN:?}
       NTFY_BEHIND_PROXY: "true"
       NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
       NTFY_AUTH_FILE: /var/lib/ntfy/user.db
@@ -97,10 +96,8 @@ configs:
   caddyfile:
     content: |
       ${HUB_DOMAIN:?} {
+        reverse_proxy /ntfy-* ntfy:80
         reverse_proxy hub:8080
-      }
-      ${NTFY_DOMAIN:?} {
-        reverse_proxy ntfy:80
       }
 
 networks:

@@ -7,7 +7,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = tempfile.mkdtemp(prefix="agent-hub-test-")
 HUB, NTFY, API = "http://127.0.0.1:18080", "http://127.0.0.1:18081", "http://127.0.0.1:18082"
 PASSWORD = "test-password-0123456789"
-env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", NTFY_DOMAIN="ntfy.localhost", ANTHROPIC_API_KEY="test", PASSWORD=PASSWORD)
+env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", ANTHROPIC_API_KEY="test", PASSWORD=PASSWORD)
 COMPOSE = ["docker", "compose", "-p", "agent-hub-test", "--project-directory", ROOT,
            "-f", f"{ROOT}/docker-compose.yml", "-f", f"{ROOT}/tests/docker-compose.yml"]
 cookie, failed = None, 0
@@ -122,8 +122,8 @@ def main():
 
     # ntfy
     auth = {"authorization": "Basic " + base64.b64encode(f"hub:{PASSWORD}".encode()).decode()}
-    wait("ntfy got the message", lambda: "children are working" in str(http(NTFY + "/hub/json?poll=1", headers=auth)[1]))
-    check("ntfy refuses strangers", http(NTFY + "/hub/json?poll=1")[0] == 403 and http(NTFY + "/hub", "x", raw=True)[0] == 403)
+    wait("ntfy got the message", lambda: "children are working" in str(http(NTFY + "/ntfy-hub/json?poll=1", headers=auth)[1]))
+    check("ntfy refuses strangers", http(NTFY + "/ntfy-hub/json?poll=1")[0] == 403 and http(NTFY + "/ntfy-hub", "x", raw=True)[0] == 403)
 
     # Shell
     wait("shell finishes", lambda: outcomes("shell") == ["done"], 60)

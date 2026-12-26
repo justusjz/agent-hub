@@ -24,13 +24,13 @@ containers through the Docker socket. Agents have ten tools: `bash`, `create_age
 
 ## Install
 
-You need an x86-64 Linux machine used for nothing else, with Docker (Compose 2.23.1 or later), and two
-domains pointing to it. Copy [`docker-compose.yml`](docker-compose.yml) there, put the four values
+You need an x86-64 Linux machine used for nothing else, with Docker (Compose 2.23.1 or later), and a
+domain pointing to it. Copy [`docker-compose.yml`](docker-compose.yml) there, put the three values
 described at its top into `.env` next to it, and run `docker compose up -d`.
 
 - **Web UI:** `https://<HUB_DOMAIN>`
-- **Phone:** install the ntfy app, add the server `https://<NTFY_DOMAIN>` with user `hub` and your
-  password, and subscribe to the topic `hub`.
+- **Phone:** install the ntfy app, add the server `https://<HUB_DOMAIN>` with user `hub` and your
+  password, and subscribe to the topic `ntfy-hub`.
 
 To update, run `docker compose pull && docker compose up -d`. If there is a new agent image, the hub
 recreates the containers. All other settings are listed in the compose file.
