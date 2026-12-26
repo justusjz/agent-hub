@@ -7,20 +7,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = tempfile.mkdtemp(prefix="agent-hub-test-")
 HUB, NTFY, API = "http://127.0.0.1:18080", "http://127.0.0.1:18081", "http://127.0.0.1:18082"
 PASSWORD = "test-password-0123456789"
-ENV = f"""ANTHROPIC_API_KEY=test
-HUB_DOMAIN=hub.localhost
-NTFY_DOMAIN=ntfy.localhost
-PUBLIC_URL={HUB}
-HUB_PASSWORD={PASSWORD}
-DATA_DIR={DATA}
-NTFY_URL=http://ntfy
-NTFY_TOPIC=hub
-NTFY_USER=hub
-NTFY_PASSWORD=ntfy-test
-"""
-env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", NTFY_DOMAIN="ntfy.localhost")
+env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", NTFY_DOMAIN="ntfy.localhost", ANTHROPIC_API_KEY="test", PASSWORD=PASSWORD)
 COMPOSE = ["docker", "compose", "-p", "agent-hub-test", "--project-directory", ROOT,
-           "-f", f"{ROOT}/docker-compose.yml", "-f", f"{DATA}/test.yml"]
+           "-f", f"{ROOT}/docker-compose.yml", "-f", f"{ROOT}/tests/docker-compose.yml"]
 cookie, failed = None, 0
 
 
@@ -88,13 +77,8 @@ def outputs(name):
 
 def main():
     global cookie
-    with open(f"{DATA}/env", "w") as f: f.write(ENV)
-    with open(f"{ROOT}/tests/docker-compose.yml") as f, open(f"{DATA}/test.yml", "w") as g:
-        g.write(f.read().replace("  hub:\n", f"  hub:\n    env_file: !override {DATA}/env\n", 1))
     sh(*COMPOSE, "up", "-d", "--no-build", "hub", "ntfy", "fakeapi")
     wait("hub is up", lambda: http(HUB + "/")[0] == 200)
-    wait("ntfy user", lambda: subprocess.run([*COMPOSE, "exec", "-T", "-e", "NTFY_PASSWORD=ntfy-test", "ntfy", "ntfy", "user", "add",
-         "--role=admin", "--ignore-exists", "hub"], env=env, capture_output=True).returncode == 0)
 
     # Login
     check("API needs a login", http(HUB + "/api/messages")[0] == 401 and http(HUB + "/api/agents/1/stop", {})[0] == 401)
@@ -136,7 +120,7 @@ def main():
     check("bad and duplicate names are refused", "invalid name" in out and "already have a child" in out and "no child named" in out)
 
     # ntfy
-    auth = {"authorization": "Basic " + base64.b64encode(b"hub:ntfy-test").decode()}
+    auth = {"authorization": "Basic " + base64.b64encode(f"hub:{PASSWORD}".encode()).decode()}
     wait("ntfy got the message", lambda: "children are working" in str(http(NTFY + "/hub/json?poll=1", headers=auth)[1]))
     check("ntfy refuses strangers", http(NTFY + "/hub/json?poll=1")[0] == 403 and http(NTFY + "/hub", "x", raw=True)[0] == 403)
 
@@ -245,6 +229,8 @@ def main():
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
     wait("a new container is set up", lambda: "/setup-ran" in sh("docker", "exec", worker, "ls", "/setup-ran", "/start-ran", check=False))
     check("with its cron jobs", "0 0 * * * true" in sh("docker", "exec", worker, "crontab", "-l", check=False))
+
+    check("a copy of the database for backups", os.path.getsize(f"{DATA}/backup.db") > 10000)
 
     check("valid requests to the model API", not http(API)[1]["problems"], http(API)[1]["problems"])
 

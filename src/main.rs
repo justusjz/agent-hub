@@ -60,6 +60,9 @@ async fn main() -> Result<()> {
         api_down: false.into(),
         cfg,
     });
+    if let Err(e) = docker::update(&hub).await {
+        eprintln!("updating the agent image: {e:#}");
+    }
     // Agents may have services and cron jobs, so all containers run even if no agent is awake.
     for a in hub.db.agents()? {
         if let Err(e) = docker::ensure(&hub, &a).await {
@@ -68,6 +71,7 @@ async fn main() -> Result<()> {
     }
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
+    tokio::spawn(hub.clone().copy_database());
 
     let listener = tokio::net::TcpListener::bind(&hub.cfg.listen).await?;
     eprintln!("listening on {}", hub.cfg.listen);
@@ -224,6 +228,16 @@ impl Hub {
             self.abort(a.id);
         }
         docker::remove(self, &all, dir).await
+    }
+
+    /// Keeps a copy of the database that backups can read at any time.
+    async fn copy_database(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.db.copy_to(&self.cfg.data_dir.join("backup.db")) {
+                eprintln!("copying the database: {e:#}");
+            }
+            sleep(Duration::from_secs(3600)).await;
+        }
     }
 
     /// Sends messages for the human to ntfy, or those for a parent hub to its webhook.

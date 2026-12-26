@@ -1,7 +1,0 @@
-{$HUB_DOMAIN} {
-	reverse_proxy hub:8080
-}
-
-{$NTFY_DOMAIN} {
-	reverse_proxy ntfy:80
-}

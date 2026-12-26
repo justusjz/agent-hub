@@ -1,5 +1,4 @@
 target
 .git
 .env
-backup.env
 tests

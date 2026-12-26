@@ -86,6 +86,14 @@ impl Db {
         Ok(Db(Mutex::new(db)))
     }
 
+    /// Writes a consistent copy, because copying the file of a running database is not safe.
+    pub fn copy_to(&self, path: &Path) -> Result<()> {
+        let new = path.with_extension("new");
+        std::fs::remove_file(&new).ok();
+        self.exec("VACUUM INTO ?1", [new.to_string_lossy()])?;
+        Ok(std::fs::rename(new, path)?)
+    }
+
     fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
         Ok(self.0.lock().unwrap().execute(sql, p)?)
     }

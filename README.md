@@ -24,15 +24,16 @@ containers through the Docker socket. Agents have ten tools: `bash`, `create_age
 
 ## Install
 
-You need an x86-64 Linux machine used for nothing else, with Docker, and two domains pointing to it.
+You need an x86-64 Linux machine used for nothing else, with Docker (Compose 2.23.1 or later), and two
+domains pointing to it. Copy [`docker-compose.yml`](docker-compose.yml) there, put the four values
+described at its top into `.env` next to it, and run `docker compose up -d`.
 
-```bash
-./setup.sh hub.example.com ntfy.example.com
-```
+- **Web UI:** `https://<HUB_DOMAIN>`
+- **Phone:** install the ntfy app, add the server `https://<NTFY_DOMAIN>` with user `hub` and your
+  password, and subscribe to the topic `hub`.
 
-It asks for an Anthropic API key and prints how to log in and how to set up the ntfy app. Run
-`./setup.sh` again after pulling changes. All settings are in `.env`, explained in `.env.example`.
-After changing them, run `docker compose up -d`.
+To update, run `docker compose pull && docker compose up -d`. If there is a new agent image, the hub
+recreates the containers. All other settings are listed in the compose file.
 
 The default model, Claude Opus 5.6, requires 30-day data retention in your Anthropic organization.
 
@@ -62,17 +63,9 @@ $DATA_DIR/agents/root/children/x/home       its child x, and so on
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
 ```
 
-Containers are disposable. To move all agents to a new image:
-
-```bash
-docker build --pull --no-cache -t agent-hub-agent agent
-docker ps -aq --filter label=agent-hub | xargs docker rm -f
-docker compose restart hub
-```
-
-**Backup:** put `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` and the storage's credentials in `backup.env`
-and run `backup.sh` daily from the host's cron. **Restore:** stop the hub, restore `$DATA_DIR` with
-restic, rename `hub-backup.db` to `hub.db`, put `hub.env` back as `.env`, and run `./setup.sh`.
+**Backup:** add `RESTIC_REPOSITORY`, `RESTIC_PASSWORD` and the storage's credentials to `.env`. The
+`backup` service then makes an encrypted backup every day. **Restore:** stop everything, restore the
+data directory with restic, rename `backup.db` to `hub.db`, and start again.
 
 What agents build on other machines is not part of this. They have to copy what matters into their home.
 

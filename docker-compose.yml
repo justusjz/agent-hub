@@ -1,26 +1,61 @@
+# The whole installation. Fill in a file named .env next to this one, then: docker compose up -d
+#
+#   ANTHROPIC_API_KEY=sk-ant-...
+#   HUB_DOMAIN=hub.example.com
+#   NTFY_DOMAIN=ntfy.example.com
+#   PASSWORD=...                 at least 16 characters, for the web UI and for ntfy (user "hub")
+#
+# Both domains must point to this machine. To update: docker compose pull && docker compose up -d
 name: agent-hub
 
 services:
   hub:
-    build: .
+    image: ghcr.io/OWNER/agent-hub
     init: true
     restart: unless-stopped
-    env_file: .env
+    depends_on: [ntfy]
+    networks: [default, agents]
     volumes:
       # Gives the hub control over the whole machine. Never mount this into an agent.
       - /var/run/docker.sock:/var/run/docker.sock
       # Same path inside and outside, because the hub tells Docker which host directories to mount.
-      - ${DATA_DIR}:${DATA_DIR}
-    networks: [default, agents]
-    depends_on: [ntfy]
+      - ${DATA_DIR:-/srv/agent-hub}:${DATA_DIR:-/srv/agent-hub}
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?}
+      PUBLIC_URL: https://${HUB_DOMAIN:?}
+      HUB_PASSWORD: ${PASSWORD:?}
+      DATA_DIR: ${DATA_DIR:-/srv/agent-hub}
+      AGENT_IMAGE: ghcr.io/OWNER/agent-hub-agent
+      NTFY_URL: http://ntfy
+      NTFY_TOPIC: hub
+      NTFY_USER: hub
+      NTFY_PASSWORD: ${PASSWORD:?}
+      # Optional, with their defaults:
+      # MODEL: claude-opus-5-6
+      # MODEL_PRICE: ""         # input,cache_read,cache_write,output in USD per million tokens, for unknown models
+      # EFFORT: medium          # low, medium, high, xhigh, max
+      # ROOT_BUDGET: 20         # USD per day for everything together. Only used when root is created
+      # AGENT_BUDGET: 5         # USD per day for a new agent, unless its parent says otherwise
+      # MAX_RUNS: 4             # agents working at the same time, not counting root
+      # MAX_AGENTS: 50
+      # CONTEXT_LIMIT: 150000   # tokens after which an agent saves its state and starts fresh
+      # AGENT_MEMORY: 2g        # per container
+      # AGENT_CPUS: 2           # per container
+      # PARENT_URL: ""          # a webhook on another hub, if this hub's root has a parent there
 
   ntfy:
     image: binwiederhier/ntfy
-    command: serve
     restart: unless-stopped
+    # The user can only be created once the server has created its database.
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        (until ntfy user add --role=admin --ignore-exists hub; do sleep 1; done
+         ntfy user change-pass hub) >/dev/null 2>&1 &
+        exec ntfy serve
     environment:
-      NTFY_BASE_URL: https://${NTFY_DOMAIN}
-      NTFY_LISTEN_HTTP: ":80"
+      NTFY_PASSWORD: ${PASSWORD:?}
+      NTFY_BASE_URL: https://${NTFY_DOMAIN:?}
       NTFY_BEHIND_PROXY: "true"
       NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
       NTFY_AUTH_FILE: /var/lib/ntfy/user.db
@@ -33,12 +68,38 @@ services:
     image: caddy:2
     restart: unless-stopped
     ports: ["80:80", "443:443"]
-    environment:
-      HUB_DOMAIN: ${HUB_DOMAIN}
-      NTFY_DOMAIN: ${NTFY_DOMAIN}
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy:/data
+    configs: [{source: caddyfile, target: /etc/caddy/Caddyfile}]
+    volumes: [caddy:/data]
+
+  # Encrypted daily backup. Does nothing until RESTIC_REPOSITORY and RESTIC_PASSWORD are in .env.
+  # Keep a copy of .env elsewhere: without the password the backup is worthless.
+  backup:
+    image: restic/restic
+    init: true
+    restart: unless-stopped
+    hostname: agent-hub
+    env_file: [{path: .env, required: false}] # also holds the storage's credentials, such as AWS_ACCESS_KEY_ID
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        [ -n "$$RESTIC_REPOSITORY" ] || exec sleep infinity
+        restic cat config >/dev/null 2>&1 || restic init
+        while true; do
+          restic backup /data --exclude '/data/hub.db*' &&
+            restic forget --prune --keep-daily 7 --keep-weekly 5 --keep-monthly 12
+          sleep 86400
+        done
+    volumes: ["${DATA_DIR:-/srv/agent-hub}:/data:ro"]
+
+configs:
+  caddyfile:
+    content: |
+      ${HUB_DOMAIN:?} {
+        reverse_proxy hub:8080
+      }
+      ${NTFY_DOMAIN:?} {
+        reverse_proxy ntfy:80
+      }
 
 networks:
   agents:

@@ -68,6 +68,22 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
     docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
 }
 
+/// Called at startup: gets the current agent image and removes containers made from an older one.
+/// `ensure` then creates them again.
+pub async fn update(hub: &Hub) -> Result<()> {
+    if let Err(e) = docker(&["pull", "-q", &hub.cfg.agent_image]).await {
+        eprintln!("using the local agent image: {e:#}");
+    }
+    let image = docker(&["image", "inspect", "-f", "{{.Id}}", &hub.cfg.agent_image]).await?;
+    for a in hub.db.agents()? {
+        let name = container(hub, a.id);
+        if docker(&["inspect", "-f", "{{.Image}}", &name]).await.is_ok_and(|used| used != image) {
+            docker(&["rm", "-f", &name]).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the containers of destroyed agents and moves the topmost one's directory away.
 pub async fn remove(hub: &Hub, agents: &[Agent], dir: PathBuf) -> Result<()> {
     let _lock = hub.docker_lock.lock().await;

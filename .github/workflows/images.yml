@@ -1,0 +1,27 @@
+name: images
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * 1" # Arch moves on, so rebuild weekly
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          docker build --pull -t agent-hub-test .
+          docker build --pull -t agent-hub-agent agent
+      - name: Test
+        run: tests/e2e.py
+      - name: Push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          repo=$(echo "ghcr.io/${{ github.repository }}" | tr A-Z a-z)
+          docker tag agent-hub-test "$repo" && docker push "$repo"
+          docker tag agent-hub-agent "$repo-agent" && docker push "$repo-agent"

@@ -1,4 +1,4 @@
-//! Settings, all from environment variables. See .env.example.
+//! Settings, all from environment variables. See docker-compose.yml.
 
 use anyhow::{Context, Result, bail};
 use std::{env, path::PathBuf, str::FromStr};
