@@ -1,4 +1,4 @@
-//! The web UI's API and the incoming webhooks.
+//! The web UI's API, and the URLs of inboxes.
 
 use crate::{
     Hub,
@@ -20,9 +20,6 @@ use std::sync::Arc;
 
 type Reply = Result<Json<Value>, Error>;
 type S = State<Arc<Hub>>;
-
-/// An agent does not get more unread webhook messages than this.
-const MAX_UNREAD: i64 = 100;
 
 pub struct Error(StatusCode, String);
 
@@ -61,7 +58,9 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/app.js", file("text/javascript; charset=utf-8", include_str!("../ui/app.js")))
         .route("/style.css", file("text/css; charset=utf-8", include_str!("../ui/style.css")))
         .nest("/api", api)
-        .route("/hook/{token}", post(webhook).layer(DefaultBodyLimit::max(256 * 1024)))
+        .route("/inbox/{token}", post(inbox))
+        .route("/hook/{token}", post(inbox)) // the old name
+        .layer(DefaultBodyLimit::max(256 * 1024))
         .with_state(hub)
 }
 
@@ -159,6 +158,7 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "agent": hub.db.agent(id)?,
         "path": hub.db.path(id)?.join("/"),
         "messages": hub.db.agent_messages(id)?,
+        "inboxes": hub.db.inboxes(id)?,
         "runs": hub.db.runs(id)?,
         "day": today(),
     })))
@@ -200,17 +200,16 @@ async fn limits(State(hub): S, Path(id): Path<i64>, Json(l): Json<Limits>) -> Re
     Ok(Json(json!({})))
 }
 
-// --- webhooks ---
+// --- inboxes ---
 
-async fn webhook(State(hub): S, Path(token): Path<String>, body: Bytes) -> Reply {
-    let Some((agent, name)) = hub.db.webhook(&token)? else {
-        return Err(Error(StatusCode::NOT_FOUND, "no such webhook".into()));
+async fn inbox(State(hub): S, Path(token): Path<String>, body: Bytes) -> Reply {
+    let Some(inbox) = hub.db.inbox(&token)? else {
+        return Err(Error(StatusCode::NOT_FOUND, "no such inbox".into()));
     };
-    if hub.db.undelivered(agent)? >= MAX_UNREAD {
-        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "too many unread messages".into()));
-    }
     let text = String::from_utf8_lossy(&body);
     let text = if text.trim().is_empty() { "(empty)" } else { &text };
-    let id = hub.post(From::Webhook(name), Some(agent), text, &[])?;
-    Ok(Json(json!({"id": id})))
+    match hub.post_to_inbox(&inbox, None, text, &[]) {
+        Ok(id) => Ok(Json(json!({"id": id}))),
+        Err(e) => Err(Error(StatusCode::TOO_MANY_REQUESTS, format!("{e:#}"))),
+    }
 }

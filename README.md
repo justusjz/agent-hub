@@ -10,17 +10,22 @@ schedules or servers, is code the agents write themselves.
 
 - **An agent** is a directory, an Arch Linux container and a place in the tree. It remembers nothing
   between runs except its files, above all `MEMORY.md`.
-- **A message** goes from an agent to its parent or a child. It has a number and can refer to others.
+- **A message** goes from an agent to its parent, a child or an inbox. It has a number and can refer to others.
   You are root's parent.
 - **A run** starts when an agent has new messages and ends when it has nothing left to do.
   Messages that arrive meanwhile are shown to it between two steps.
-- **A webhook** is a URL that turns every POST into a message to one agent. That is how programs wake
-  agents: cron jobs, scripts on other machines, outside services, other hubs.
+- **An inbox** is a URL that turns everything posted to it into a message to one agent. Agents create
+  them and pass the URLs around freely. That is how programs, cron jobs and outside services wake an
+  agent, and how agents that are far apart in the tree talk directly.
+
+The tree decides who is responsible: who creates, instructs, pays for and destroys an agent. Inboxes
+only carry requests and information. Messages between parent and child don't need one, and nobody else
+can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
 containers through the Docker socket. Agents have ten tools: `bash`, `create_agent`, `set_limits`,
 `destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
-`create_webhook` and `delete_webhook`.
+`create_inbox` and `delete_inbox`.
 
 ## Install
 
@@ -85,8 +90,8 @@ What agents build on other machines is not part of this. They have to copy what 
 
 ## Second hub
 
-An agent can install another hub on another machine. Set its `PARENT_URL` to a webhook of the agent
-that owns it. Its root then reports there instead of to a human, and creates a webhook for the answers.
+An agent can install another hub on another machine. Set its `PARENT_URL` to an inbox of the agent
+that owns it. Its root then reports there instead of to a human, and creates an inbox for the answers.
 
 ## Code
 
@@ -98,7 +103,7 @@ that owns it. Its root then reports there instead of to a human, and creates a w
 | `src/docker.rs` | Containers and running commands in them |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
-| `src/web.rs`, `ui/` | Web UI and webhooks |
+| `src/web.rs`, `ui/` | Web UI and the URLs of inboxes |
 | `src/prompt.md` | What every agent is told. **Behavior is mostly changed here** |
 
 Tests: `cargo test`, and `tests/e2e.py`, which runs everything against a scripted model:

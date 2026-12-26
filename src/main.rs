@@ -11,7 +11,7 @@ mod web;
 use agent::Outcome;
 use anyhow::{Context, Result};
 use config::Config;
-use db::{Agent, Db, From, Message, now, today};
+use db::{Agent, Db, From, Inbox, Message, now, today};
 use std::{
     collections::HashMap,
     sync::{
@@ -24,6 +24,9 @@ use tokio::{sync::Notify, task::AbortHandle, time::sleep};
 
 const ROOT_BRIEF: &str = "You are the human's assistant and the head of all other agents. Understand what the human \
     wants, get it done, mostly by delegating to children, and keep the human informed about what matters.";
+
+/// Nobody can fill an agent's inboxes with more unread messages than this.
+const MAX_UNREAD: i64 = 100;
 
 /// A run that fails this many times in a row stops the agent.
 const MAX_FAILURES: i64 = 3;
@@ -87,7 +90,7 @@ async fn main() -> Result<()> {
 impl Hub {
     /// The only way to wake an agent.
     fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
-        // Its parent (or the human) can start a stopped agent, a webhook cannot.
+        // Its parent (or the human) can start a stopped agent, an inbox cannot.
         let from_above = match (&from, to) {
             (From::Human, _) => true,
             (From::Agent(id), Some(to)) => self.db.agent(to)?.parent_id == Some(*id),
@@ -104,6 +107,11 @@ impl Hub {
             None => self.outbox.notify_one(),
         }
         Ok(id)
+    }
+
+    fn post_to_inbox(&self, inbox: &Inbox, sender: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
+        anyhow::ensure!(self.db.undelivered(inbox.agent_id)? < MAX_UNREAD, "the owner has too many unread messages");
+        self.post(From::Inbox { name: inbox.name.clone(), sender }, Some(inbox.agent_id), body, refs)
     }
 
     /// Starts a run for every agent that has something to do.
@@ -250,7 +258,7 @@ impl Hub {
         }
     }
 
-    /// Sends messages for the human to ntfy, or those for a parent hub to its webhook.
+    /// Sends messages for the human to ntfy, or those for a parent hub to its inbox.
     async fn send_outbox(self: Arc<Self>) {
         loop {
             let result = async {
@@ -269,8 +277,7 @@ impl Hub {
 
     async fn send(&self, m: &Message) -> Result<()> {
         let request = if let Some(url) = &self.cfg.parent_url {
-            let refs = m.refs.iter().map(|r| format!(" re #{r}")).collect::<String>();
-            self.http.post(url).body(format!("[#{}{refs}]\n{}", m.id, m.body))
+            self.http.post(url).body(with_numbers(m.id, &m.refs, &m.body))
         } else if let Some(n) = &self.cfg.ntfy {
             let mut text: String = m.body.chars().take(1000).collect();
             if text.len() < m.body.len() {
@@ -292,18 +299,30 @@ impl Hub {
 
     /// A message as an agent sees it.
     fn render(&self, me: &Agent, m: &Message) -> Result<String> {
-        let name = |id: Option<i64>, via: Option<&str>| -> Result<String> {
-            Ok(match (id, via) {
-                (Some(id), _) if id == me.id => "you".into(),
-                (Some(id), _) if Some(id) == me.parent_id => "parent".into(),
-                (Some(id), _) => self.db.agent(id)?.name,
-                (None, None | Some("human")) => "parent".into(),
-                (None, Some(via)) => via.into(),
+        let name = |id: Option<i64>| -> Result<String> {
+            Ok(match id {
+                Some(id) if id == me.id => "you".into(),
+                id if id == me.parent_id => "parent".into(),
+                Some(id) => self.db.agent(id)?.name,
+                None => "parent".into(),
             })
+        };
+        // An agent that posts to an inbox is neither parent nor child, even if it happens to be one.
+        let path = |id: i64| Ok::<_, anyhow::Error>(self.db.path(id)?.join("/"));
+        let from = match (m.from_id, m.via.as_deref()) {
+            (Some(id), _) if id == me.id => "you".into(),
+            (Some(id), Some(inbox)) => format!("{inbox}\" sender=\"{}", path(id)?),
+            (None, Some(via)) if via != "human" => via.into(),
+            (id, _) => name(id)?,
+        };
+        let to = match (m.to_id, &m.to_url, &m.via) {
+            (Some(id), ..) if id == me.id => String::new(),
+            (_, Some(url), _) => format!(" to=\"{url}\""),
+            (Some(id), _, Some(inbox)) => format!(" to=\"{inbox} of {}\"", path(id)?),
+            (id, ..) => format!(" to=\"{}\"", name(id)?),
         };
         let refs = m.refs.iter().map(|r| format!("#{r}")).collect::<Vec<_>>().join(" ");
         let refs = if refs.is_empty() { refs } else { format!(" refs=\"{refs}\"") };
-        let to = if m.to_id == Some(me.id) { String::new() } else { format!(" to=\"{}\"", name(m.to_id, None)?) };
         // The body must not be able to end this message and fake another one.
         let mut body: String = m.body.chars().take(50_000).collect();
         if body.len() < m.body.len() {
@@ -311,12 +330,17 @@ impl Hub {
         }
         let body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
         Ok(format!(
-            "<message id=\"#{}\" from=\"{}\"{to}{refs} at=\"{}\">\n{body}\n</message>",
+            "<message id=\"#{}\" from=\"{from}\"{to}{refs} at=\"{}\">\n{body}\n</message>",
             m.id,
-            name(m.from_id, m.via.as_deref())?,
             time(m.created_at),
         ))
     }
+}
+
+/// How a message looks on another hub, so that an answer can refer to it.
+fn with_numbers(id: i64, refs: &[i64], body: &str) -> String {
+    let refs: String = refs.iter().map(|r| format!(" re #{r}")).collect();
+    format!("[#{id}{refs}]\n{body}")
 }
 
 fn time(t: i64) -> String {

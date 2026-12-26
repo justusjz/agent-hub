@@ -1,7 +1,7 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
 use anyhow::{Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, Row, params};
 use serde::Serialize;
 use std::{path::Path, sync::Mutex};
 
@@ -26,6 +26,7 @@ pub struct Message {
     pub from_id: Option<i64>,
     pub via: Option<String>,
     pub to_id: Option<i64>,
+    pub to_url: Option<String>,
     pub body: String,
     pub refs: Vec<i64>,
     pub created_at: i64,
@@ -37,7 +38,17 @@ pub enum From {
     Agent(i64),
     Human,
     Hub,
-    Webhook(String),
+    /// Someone who has the URL of this inbox. The sender is only known if it used `post_message`.
+    Inbox { name: String, sender: Option<i64> },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Inbox {
+    #[serde(skip)] // whoever has the token can post
+    pub token: String,
+    pub agent_id: i64,
+    pub name: String,
+    pub description: String,
 }
 
 pub fn now() -> i64 {
@@ -50,7 +61,7 @@ pub fn today() -> i64 {
 }
 
 const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark";
-const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at";
+const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT ?1 UNION ALL SELECT a.id FROM agents a JOIN tree ON a.parent_id = tree.id)";
@@ -79,13 +90,34 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         refs: serde_json::from_str(&r.get::<_, String>(5)?).unwrap_or_default(),
         created_at: r.get(6)?,
         handled_at: r.get(7)?,
+        to_url: r.get(8)?,
     })
+}
+
+fn inbox(r: &Row) -> rusqlite::Result<Inbox> {
+    Ok(Inbox { token: r.get(0)?, agent_id: r.get(1)?, name: r.get(2)?, description: r.get(3)? })
+}
+
+/// Inboxes used to be called webhooks.
+fn migrate(db: &Connection) -> Result<()> {
+    if db.table_exists(None, "webhooks")? {
+        db.execute_batch(
+            "BEGIN;
+             ALTER TABLE webhooks RENAME TO inboxes;
+             ALTER TABLE inboxes ADD COLUMN description TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN to_url TEXT;
+             UPDATE messages SET via = 'inbox:' || substr(via, 9) WHERE via LIKE 'webhook:%';
+             COMMIT;",
+        )?;
+    }
+    Ok(())
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        migrate(&db)?;
         db.execute_batch(include_str!("schema.sql"))?;
         Ok(Db(Mutex::new(db)))
     }
@@ -174,7 +206,7 @@ impl Db {
     pub fn destroy(&self, id: i64) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
-        tx.execute(&format!("{TREE} DELETE FROM webhooks WHERE agent_id IN tree"), [id])?;
+        tx.execute(&format!("{TREE} DELETE FROM inboxes WHERE agent_id IN tree"), [id])?;
         tx.execute(
             &format!("{TREE} UPDATE messages SET handled_at = ?2 WHERE handled_at IS NULL AND to_id IN tree"),
             [id, now()],
@@ -280,7 +312,7 @@ impl Db {
             From::Agent(id) => (Some(id), None),
             From::Human => (None, Some("human".to_string())),
             From::Hub => (None, Some("hub".to_string())),
-            From::Webhook(name) => (None, Some(format!("webhook:{name}"))),
+            From::Inbox { name, sender } => (sender, Some(format!("inbox:{name}"))),
         };
         let db = self.0.lock().unwrap();
         db.execute(
@@ -288,6 +320,22 @@ impl Db {
             params![from_id, via, to, body, serde_json::to_string(refs)?, now()],
         )?;
         Ok(db.last_insert_rowid())
+    }
+
+    /// Records a message to an inbox on another hub. The caller delivers it.
+    pub fn post_outside(&self, from: i64, url: &str, body: &str, refs: &[i64]) -> Result<i64> {
+        let db = self.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO messages (from_id, to_url, body, refs, created_at, delivered_at, handled_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+            params![from, url, body, serde_json::to_string(refs)?, now()],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn delete_message(&self, id: i64) -> Result<()> {
+        self.exec("DELETE FROM messages WHERE id = ?1", [id])?;
+        Ok(())
     }
 
     /// Everything unfinished (at the start of a run), or only what is new (during one).
@@ -334,14 +382,14 @@ impl Db {
     /// The conversation between the human and the root agent, newest first.
     pub fn human_messages(&self, before: i64, limit: i64) -> Result<Vec<Message>> {
         let sql = format!(
-            "SELECT {MESSAGE} FROM messages WHERE (to_id IS NULL OR via = 'human') AND id < ?1 ORDER BY id DESC LIMIT ?2"
+            "SELECT {MESSAGE} FROM messages WHERE ((to_id IS NULL AND to_url IS NULL) OR via = 'human') AND id < ?1 ORDER BY id DESC LIMIT ?2"
         );
         self.query(&sql, [before, limit], message)
     }
 
     /// Messages to the outside that ntfy or the parent hub has not accepted yet.
     pub fn outbox(&self) -> Result<Vec<Message>> {
-        let sql = format!("SELECT {MESSAGE} FROM messages WHERE to_id IS NULL AND delivered_at IS NULL ORDER BY id LIMIT 20");
+        let sql = format!("SELECT {MESSAGE} FROM messages WHERE to_id IS NULL AND to_url IS NULL AND delivered_at IS NULL ORDER BY id LIMIT 20");
         self.query(&sql, [], message)
     }
 
@@ -350,34 +398,28 @@ impl Db {
         Ok(())
     }
 
-    // --- webhooks ---
+    // --- inboxes ---
 
-    pub fn create_webhook(&self, agent: i64, name: &str, token: &str) -> Result<()> {
+    pub fn create_inbox(&self, i: &Inbox) -> Result<()> {
         let created = self.exec(
-            "INSERT INTO webhooks (token, agent_id, name) SELECT ?1, ?2, ?3
+            "INSERT INTO inboxes (token, agent_id, name, description) SELECT ?1, ?2, ?3, ?4
              WHERE EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND state != 'destroyed')",
-            params![token, agent, name],
+            params![i.token, i.agent_id, i.name, i.description],
         )?;
         ensure!(created == 1, "the agent was destroyed");
         Ok(())
     }
 
-    pub fn delete_webhook(&self, agent: i64, name: &str) -> Result<bool> {
-        Ok(self.exec("DELETE FROM webhooks WHERE agent_id = ?1 AND name = ?2", params![agent, name])? > 0)
+    pub fn delete_inbox(&self, agent: i64, name: &str) -> Result<bool> {
+        Ok(self.exec("DELETE FROM inboxes WHERE agent_id = ?1 AND name = ?2", params![agent, name])? > 0)
     }
 
-    /// (name, token) of each of the agent's webhooks.
-    pub fn webhooks(&self, agent: i64) -> Result<Vec<(String, String)>> {
-        self.query("SELECT name, token FROM webhooks WHERE agent_id = ?1 ORDER BY name", [agent], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+    pub fn inboxes(&self, agent: i64) -> Result<Vec<Inbox>> {
+        self.query("SELECT token, agent_id, name, description FROM inboxes WHERE agent_id = ?1 ORDER BY name", [agent], inbox)
     }
 
-    pub fn webhook(&self, token: &str) -> Result<Option<(i64, String)>> {
-        let db = self.0.lock().unwrap();
-        Ok(db
-            .query_row("SELECT agent_id, name FROM webhooks WHERE token = ?1", [token], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+    pub fn inbox(&self, token: &str) -> Result<Option<Inbox>> {
+        Ok(self.query("SELECT token, agent_id, name, description FROM inboxes WHERE token = ?1", [token], inbox)?.pop())
     }
 
     // --- runs ---
@@ -472,6 +514,10 @@ mod tests {
         (db, root, child, grandchild)
     }
 
+    fn inbox(agent_id: i64) -> Inbox {
+        Inbox { token: "token".into(), agent_id, name: "w".into(), description: String::new() }
+    }
+
     fn runnable(db: &Db) -> Vec<i64> {
         db.runnable().unwrap().iter().map(|a| a.id).collect()
     }
@@ -498,7 +544,7 @@ mod tests {
     fn a_long_queue_is_delivered_in_parts() {
         let (db, root, ..) = db();
         for i in 0..70 {
-            db.post(From::Webhook("x".into()), Some(root), &i.to_string(), &[]).unwrap();
+            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[]).unwrap();
         }
         assert_eq!(db.deliver(root, false).unwrap().len(), 50);
         assert_eq!(db.deliver(root, true).unwrap().len(), 20);
@@ -508,7 +554,7 @@ mod tests {
     #[test]
     fn retry_and_stop() {
         let (db, _, child, _) = db();
-        db.post(From::Webhook("x".into()), Some(child), "hi", &[]).unwrap();
+        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[]).unwrap();
         db.retry(child, now() + 100, 1).unwrap();
         assert!(runnable(&db).is_empty()); // waits even though there is a new message
         db.stop(child).unwrap();
@@ -538,15 +584,15 @@ mod tests {
     #[test]
     fn destroying_frees_the_name() {
         let (db, root, child, grandchild) = db();
-        db.create_webhook(grandchild, "w", "token").unwrap();
+        db.create_inbox(&inbox(grandchild)).unwrap();
         db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
         db.destroy(child).unwrap();
         assert!(db.child(root, "child").is_err());
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
-        assert!(db.webhook("token").unwrap().is_none());
+        assert!(db.inbox("token").unwrap().is_none());
         // A run that is just being aborted must not leave anything behind.
         assert!(db.create_agent(Some(child), "orphan", "", 1.0, 1.0).is_err());
-        assert!(db.create_webhook(child, "w", "token").is_err());
+        assert!(db.create_inbox(&inbox(child)).is_err());
         assert!(runnable(&db).is_empty());
         let again = db.create_agent(Some(root), "child", "", 1.0, 1.0).unwrap();
         assert!(db.search(again, "", &[], 10).unwrap().is_empty()); // not the old child's messages
@@ -571,5 +617,43 @@ mod tests {
         db.recover().unwrap();
         assert_eq!(runnable(&db), [child]);
         assert!(db.last_run(child).unwrap().unwrap().0.starts_with("interrupted"));
+    }
+
+    #[test]
+    fn messages_to_other_hubs_are_only_recorded() {
+        let (db, root, child, _) = db();
+        let id = db.post_outside(child, "https://other/inbox/x", "hi", &[]).unwrap();
+        assert!(db.outbox().unwrap().is_empty()); // not for the human
+        assert!(db.human_messages(i64::MAX, 10).unwrap().is_empty());
+        assert_eq!(db.search(child, "", &[id], 1).unwrap().len(), 1);
+        assert!(db.search(root, "", &[id], 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn webhooks_become_inboxes() {
+        let path = std::env::temp_dir().join(format!("agent-hub-migration-{}.db", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let old = include_str!("schema.sql")
+            .replace("inboxes", "webhooks")
+            .replace("  description TEXT NOT NULL DEFAULT '',", "")
+            .lines()
+            .filter(|l| !l.contains("to_url TEXT"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(&old).unwrap();
+        db.execute_batch(
+            "INSERT INTO agents (id, name, brief, budget, disk_limit, created_at) VALUES (1, 'root', '', 1, 1, 0);
+             INSERT INTO webhooks (token, agent_id, name) VALUES ('t', 1, 'ci');
+             INSERT INTO messages (via, to_id, body, created_at) VALUES ('webhook:ci', 1, 'hi', 0);",
+        )
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = Db::open(&path).unwrap();
+            assert_eq!(db.inbox("t").unwrap().unwrap().name, "ci");
+            assert_eq!(db.search(1, "", &[], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -17,8 +17,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS agent_names ON agents(parent_id, name) WHERE s
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   from_id INTEGER REFERENCES agents(id),        -- NULL: see via
-  via TEXT,                                     -- human | hub | webhook:<name>
-  to_id INTEGER REFERENCES agents(id),          -- NULL: root's parent (the human or PARENT_URL)
+  via TEXT,                                     -- human | hub | inbox:<name>, which can also have a from_id
+  to_id INTEGER REFERENCES agents(id),          -- NULL: to_url or, without one, the human or PARENT_URL
+  to_url TEXT,                                  -- an inbox on another hub
   body TEXT NOT NULL,
   refs TEXT NOT NULL DEFAULT '[]',
   created_at INTEGER NOT NULL,
@@ -27,10 +28,11 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS open_messages ON messages(to_id, handled_at);
 
-CREATE TABLE IF NOT EXISTS webhooks (
+CREATE TABLE IF NOT EXISTS inboxes (            -- besides those that every agent has for its parent and children
   token TEXT PRIMARY KEY,
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
   UNIQUE (agent_id, name)
 );
 

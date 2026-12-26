@@ -2,11 +2,11 @@
 
 use crate::{
     Hub,
-    db::{Agent, From},
+    db::{Agent, From, Inbox},
     docker,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -53,10 +53,10 @@ pub fn definitions() -> Vec<BetaTool> {
         ("list_agents", "Show all your descendants with their state, open messages, spending and disk usage.", json!({}), vec![]),
         (
             "post_message",
-            "Post a message to your parent or a child. Wakes it, and starts it again if it was stopped. \
-             Returns the message's number.",
+            "Post a message to your parent, a child, or any inbox whose URL you have. Wakes the recipient. A child that \
+             was stopped is started again. Returns the message's number.",
             json!({
-                "to": {"type": "string", "description": "\"parent\" or the name of a child."},
+                "to": {"type": "string", "description": "\"parent\", the name of a child, or the URL of an inbox."},
                 "body": {"type": "string"},
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
             }),
@@ -79,12 +79,16 @@ pub fn definitions() -> Vec<BetaTool> {
             vec![],
         ),
         (
-            "create_webhook",
-            "Create a URL that turns every POST to it into a message to you.",
-            json!({"name": {"type": "string", "description": "Tells you where a message came from. Lowercase letters, digits and dashes."}}),
-            vec!["name"],
+            "create_inbox",
+            "Create an inbox: a URL that turns everything posted to it into a message to you. Give the URL to whoever \
+             should be able to reach you, whether an agent, a program or an outside service.",
+            json!({
+                "name": {"type": "string", "description": "Tells you where a message came from. Lowercase letters, digits and dashes."},
+                "description": {"type": "string", "description": "A note to yourself: who has the URL and what for."},
+            }),
+            vec!["name", "description"],
         ),
-        ("delete_webhook", "Delete one of your webhooks.", json!({"name": {"type": "string"}}), vec!["name"]),
+        ("delete_inbox", "Delete one of your inboxes. Its URL stops working.", json!({"name": {"type": "string"}}), vec!["name"]),
     ];
     list.into_iter()
         .map(|(name, description, properties, required)| {
@@ -118,6 +122,12 @@ struct SetLimits {
 #[derive(Deserialize)]
 struct Name {
     name: String,
+}
+
+#[derive(Deserialize)]
+struct CreateInbox {
+    name: String,
+    description: String,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +220,9 @@ pub async fn run(hub: &Hub, me: &Agent, tool: &str, input: Value) -> Result<Stri
         "post_message" => {
             let i: Post = parse(input)?;
             ensure!(!i.body.trim().is_empty(), "the message is empty");
+            if i.to.starts_with("http://") || i.to.starts_with("https://") {
+                return post_to_url(hub, me, &i).await;
+            }
             let to = match i.to.as_str() {
                 "parent" => me.parent_id,
                 name => Some(db.child(me.id, name)?.id),
@@ -237,25 +250,50 @@ pub async fn run(hub: &Hub, me: &Agent, tool: &str, input: Value) -> Result<Stri
             let all: Result<Vec<_>> = found.iter().map(|m| hub.render(me, m)).collect();
             Ok(all?.join("\n"))
         }
-        "create_webhook" => {
-            let i: Name = parse(input)?;
+        "create_inbox" => {
+            let i: CreateInbox = parse(input)?;
             check_name(&i.name)?;
-            ensure!(!db.webhooks(me.id)?.iter().any(|w| w.0 == i.name), "you already have a webhook named {:?}", i.name);
+            ensure!(!db.inboxes(me.id)?.iter().any(|x| x.name == i.name), "you already have an inbox named {:?}", i.name);
             let token = crate::random_token();
-            db.create_webhook(me.id, &i.name, &token)?;
-            Ok(webhook_urls(hub, &token))
+            let inbox = Inbox { token, agent_id: me.id, name: i.name, description: i.description };
+            db.create_inbox(&inbox)?;
+            Ok(inbox_urls(hub, &inbox))
         }
-        "delete_webhook" => {
+        "delete_inbox" => {
             let i: Name = parse(input)?;
-            ensure!(db.delete_webhook(me.id, &i.name)?, "you have no webhook named {:?}", i.name);
+            ensure!(db.delete_inbox(me.id, &i.name)?, "you have no inbox named {:?}", i.name);
             Ok("Deleted.".into())
         }
         _ => bail!("there is no tool named {tool:?}"),
     }
 }
 
-pub fn webhook_urls(hub: &Hub, token: &str) -> String {
-    format!("internal: {}/hook/{token}\npublic: {}/hook/{token}", hub.cfg.internal_url, hub.cfg.public_url)
+pub fn inbox_urls(hub: &Hub, i: &Inbox) -> String {
+    let token = &i.token;
+    format!("internal: {}/inbox/{token}\npublic: {}/inbox/{token}", hub.cfg.internal_url, hub.cfg.public_url)
+}
+
+async fn post_to_url(hub: &Hub, me: &Agent, p: &Post) -> Result<String> {
+    let here = [&hub.cfg.internal_url, &hub.cfg.public_url];
+    if let Some(token) = here.iter().find_map(|url| p.to.strip_prefix(url.as_str())?.strip_prefix("/inbox/")) {
+        let inbox = hub.db.inbox(token)?.context("this inbox does not exist any more")?;
+        ensure!(inbox.agent_id != me.id, "this is your own inbox");
+        let id = hub.post_to_inbox(&inbox, Some(me.id), &p.body, &p.refs)?;
+        let waits = if hub.db.agent(inbox.agent_id)?.state == "stopped" { " Its owner is stopped at the moment." } else { "" };
+        return Ok(format!("Posted as #{id}.{waits}"));
+    }
+    // From the agent's container, because the hub can reach things that agents must not.
+    let id = hub.db.post_outside(me.id, &p.to, &p.body, &p.refs)?;
+    let quote = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
+    let body = crate::with_numbers(id, &p.refs, &p.body);
+    let script = format!("printf %s {} | curl -sS --fail-with-body -m 30 --data-binary @- {}", quote(&body), quote(&p.to));
+    match docker::bash(hub, me, &script, 40).await {
+        Ok((out, 0)) => Ok(format!("Posted as #{id}. The other side answered: {out}")),
+        result => {
+            hub.db.delete_message(id)?;
+            bail!("not delivered: {}", result?.0)
+        }
+    }
 }
 
 /// One line per descendant.

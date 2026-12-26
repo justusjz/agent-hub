@@ -136,8 +136,8 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
         Some(p) => format!("You are {:?}. Your parent is {:?}.\n", db.path(me.id)?.join("/"), db.agent(p)?.name),
         None if hub.cfg.parent_url.is_some() => {
             "You are the root agent of this hub. Your parent is an agent on another hub. Your messages to \"parent\" \
-             reach it. For it to answer, it needs a webhook of yours: if you have none named \"parent\", create it and \
-             send its public URL to your parent. Messages from \"webhook:parent\" are your parent's instructions. \
+             reach it. For it to answer, it needs an inbox of yours: if you have none named \"parent\", create it and \
+             send its public URL to your parent. Messages from \"inbox:parent\" are your parent's instructions. \
              Message numbers in them belong to the other hub.\n"
                 .into()
         }
@@ -154,13 +154,13 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
     if !children.is_empty() {
         s += &format!("\n<descendants>\n{children}\n</descendants>\n");
     }
-    let hooks = db.webhooks(me.id)?;
-    if !hooks.is_empty() {
-        s += "\n<webhooks>\n";
-        for (name, token) in hooks {
-            s += &format!("{name}\n{}\n", tools::webhook_urls(hub, &token));
+    let inboxes = db.inboxes(me.id)?;
+    if !inboxes.is_empty() {
+        s += "\n<inboxes>\n";
+        for i in inboxes {
+            s += &format!("{}: {}\n{}\n", i.name, i.description, tools::inbox_urls(hub, &i));
         }
-        s += "</webhooks>\n";
+        s += "</inboxes>\n";
     }
     let open = db.deliver(me.id, false)?;
     s += "\nYour unfinished messages:\n";

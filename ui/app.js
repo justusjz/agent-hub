@@ -53,8 +53,10 @@ function showRefs() {
 
 function message(m, names) {
   const mine = m.via === 'human'
-  const from = mine ? 'you' : m.via || names?.get(m.from_id) || 'root'
-  const to = names && (names.get(m.to_id) || 'human')
+  const agent = id => names?.get(id) || (names ? 'agent ' + id : 'root')
+  const from = mine ? 'you' : m.from_id ? agent(m.from_id) : m.via
+  const inbox = m.from_id && m.via ? ` (${m.via})` : ''
+  const to = names && (m.to_url || (m.to_id ? agent(m.to_id) : 'human') + inbox)
   return el('article', { id: 'm' + m.id, className: `message ${mine ? 'mine' : ''} ${!mine && !names && !m.handled_at ? 'open' : ''}` },
     el('div', { className: 'meta' },
       link('#m' + m.id, '#' + m.id),
@@ -144,6 +146,8 @@ async function showAgent(id) {
       limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
       limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
     el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
+    d.inboxes.length > 0 && el('h2', {}, 'Inboxes'),
+    d.inboxes.length > 0 && table(['Name', 'Description'], d.inboxes.map(i => el('tr', {}, cell(i.name), cell(i.description)))),
     el('h2', {}, 'Runs'), table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
       cell(link('#r' + r.id, time(r.started_at))), cell(r.outcome || 'running'), cell(String(r.calls)), cell(usd(r.cost))))),
     el('h2', {}, 'Messages, newest first'), ...d.messages.map(m => message(m, names)),
