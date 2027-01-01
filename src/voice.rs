@@ -65,7 +65,24 @@ pub struct Line {
     pub instructions: String,
     pub greeting: String,
     pub update_minutes: Option<i64>,
+    /// Empty: the one from the settings.
+    pub voice: String,
 }
+
+/// Every voice speaks all languages, but sounds like a native speaker in one.
+pub const VOICES: [(&str, &str); 11] = [
+    ("English", "marin cedar gleam meridian halo vesper pearl ripple willow stone aabha delta cinder beacon quartz"),
+    ("German", "nuri juni flitz"),
+    ("Spanish", "senda lino luciernaga destello calandria hornero compas"),
+    ("French", "brise sillage"),
+    ("Portuguese", "bossa tempo"),
+    ("Arabic", "yomna nader"),
+    ("Hindi", "nira"),
+    ("Japanese", "harema shida"),
+    ("Korean", "noeul sandeul"),
+    ("Mandarin", "bailin tanyang"),
+    ("Turkish", "yaz orkun"),
+];
 
 /// A call in progress, as the rest of the hub sees it.
 pub struct Call {
@@ -243,13 +260,14 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
     if let Some(text) = greeting {
         input.push(json!({"type": "message", "role": "developer", "content": [{"type": "input_text", "text": text}]}));
     }
+    let voice = line.map(|l| l.voice.as_str()).filter(|v| !v.is_empty()).unwrap_or(&settings.voice);
     // Only the hub controls the session. The caller's data channel gets subtitles, but not the instructions.
     let events = ["session.input_transcript.delta", "session.output_transcript.delta", "session.delegation.created", "session.closed"];
     Ok(json!({
         "model": settings.model,
         "instructions": instructions,
         "input": input,
-        "audio": {"output": {"voice": settings.voice}},
+        "audio": {"output": {"voice": voice}},
         "delegation": {"type": "client"},
         "client": {"data_channel": {"allowed_client_events": [], "allowed_server_events": events.map(|e| json!({"type": e}))}},
     }))
@@ -272,7 +290,8 @@ fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
         s += &format!("Only the last {SHOWN} are shown. Root knows the others.\n");
     }
     for m in &open[open.len().saturating_sub(SHOWN)..] {
-        let new = if last_call.is_some_and(|t| m.created_at > t) { ", new since the last call" } else { "" };
+        // In the same second counts as new: better twice than never.
+        let new = if last_call.is_some_and(|t| m.created_at >= t) { ", new since the last call" } else { "" };
         let mut text: String = secrets::hide(hub, agent, m.body.clone())?.chars().take(600).collect();
         if m.body.chars().count() > 600 {
             text += " [cut off, root knows the rest]";

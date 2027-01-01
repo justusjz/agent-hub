@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS voice_lines (
   instructions TEXT NOT NULL,                   -- for the voice
   greeting TEXT NOT NULL,                       -- empty: the voice waits for the caller
   update_minutes INTEGER,                       -- NULL: no regular updates
+  voice TEXT NOT NULL DEFAULT '',               -- empty: the one from the settings
   UNIQUE (agent_id, name)
 );
 

@@ -134,6 +134,7 @@ pub fn definitions() -> Vec<BetaTool> {
                 "instructions": {"type": "string", "description": "What the voice should know and how it should behave, e.g. who it speaks for, when to ask you and when to be quiet. Callers may get to know it."},
                 "greeting": {"type": "string", "description": "What the voice says first. Leave out if it should wait until somebody speaks."},
                 "update_minutes": {"type": "integer", "description": "Also get what was said every so many minutes, e.g. for taking notes. Each update wakes you, which costs money. Leave out to get only what the voice needs you for, and the rest at the end."},
+                "voice": {"type": "string", "description": format!("How it sounds. Every voice speaks all languages, but is a native speaker of one, so choose by the callers' language. {}. Leave out for the one that the human has chosen.", voice::VOICES.map(|(language, names)| format!("{language}: {names}")).join("; "))},
             }),
             vec!["name", "callers", "instructions"],
         ),
@@ -201,6 +202,8 @@ struct CreateVoiceLine {
     #[serde(default)]
     greeting: String,
     update_minutes: Option<i64>,
+    #[serde(default)]
+    voice: String,
 }
 
 #[derive(Deserialize)]
@@ -369,7 +372,10 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
         "create_voice_line" => {
             let i: CreateVoiceLine = parse(input)?;
             check_name(&i.name)?;
-            ensure!(db.voice()?.is_some(), "voice is not set up. The human can do that in the web UI, on the page Models");
+            let settings = db.voice()?.context("voice is not set up. The human can do that in the web UI, on the page Models")?;
+            // Otherwise it would only turn out when somebody calls. The human may know newer ones.
+            let known = i.voice.is_empty() || i.voice == settings.voice || voice::VOICES.iter().any(|(_, names)| names.split(' ').any(|n| n == i.voice));
+            ensure!(known, "there is no voice {:?}", i.voice);
             ensure!(!db.lines(me.id)?.iter().any(|x| x.name == i.name), "you already have a voice line named {:?}", i.name);
             ensure!(i.instructions.len() + i.greeting.len() <= 20_000, "the instructions are too long");
             ensure!(i.update_minutes.is_none_or(|m| (1..=600).contains(&m)), "update_minutes must be between 1 and 600");
@@ -381,6 +387,7 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
                 instructions: i.instructions,
                 greeting: i.greeting,
                 update_minutes: i.update_minutes,
+                voice: i.voice,
             };
             db.create_line(&line)?;
             Ok(voice::urls(hub, &line))

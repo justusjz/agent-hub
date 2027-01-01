@@ -71,8 +71,8 @@ of that on other voice lines, only what the agent wrote for it.
 
 With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,
 for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The agent
-notes who gets it and how far to trust them, and can get what was said every few minutes, for example to take notes.
-During a call, the transcript is in its `~/logs`.
+notes who gets it and how far to trust them, chooses a voice, and can get what was said every few minutes, for
+example to take notes. During a call, the transcript is in its `~/logs`.
 
 A call costs $0.05 per minute, also during silence, and counts towards the agent's budget. It ends after 10 minutes
 without a word, or when the budget is used up. There can be 5 calls at the same time.

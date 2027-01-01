@@ -196,7 +196,8 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
         s += "\n<voice-lines>\n";
         for l in lines {
             let every = l.update_minutes.map(|m| format!(" Updates every {m} minutes.")).unwrap_or_default();
-            s += &format!("{}: {}{every}\n{}\n", l.name, l.callers, voice::urls(hub, &l));
+            let voice = if l.voice.is_empty() { String::new() } else { format!(" Voice: {}.", l.voice) };
+            s += &format!("{}: {}{every}{voice}\n{}\n", l.name, l.callers, voice::urls(hub, &l));
         }
         s += "</voice-lines>\n";
     }

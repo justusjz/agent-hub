@@ -386,7 +386,7 @@ def main():
 
     budget = lambda usd: http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"budget": usd})
     budget(50)
-    human(script([post("worker", script([["create_voice_line", {"name": "meeting", "callers": "strangers in a meeting", "instructions": "Take notes, and be quiet.", "greeting": "Hello, I take notes."}]], [FINISH]))], [FINISH]))
+    human(script([post("worker", script([["create_voice_line", {"name": "meeting", "callers": "strangers in a meeting", "instructions": "Take notes, and be quiet.", "greeting": "Hello, I take notes.", "voice": "juni"}], ["create_voice_line", {"name": "x", "callers": "x", "instructions": "x", "voice": "nobody"}]], [FINISH]))], [FINISH]))
     token = wait("an agent creates a voice line", lambda: re.search(r"/voice/(\w+)", outputs("worker")))[1]
     url = f"{HUB}/voice/{token}"
     def dial(*lines): return http(url, offer(*lines), {"content-type": "application/sdp", "cookie": ""}, raw=True)
@@ -401,6 +401,8 @@ def main():
     asked = next(m["id"] for m in details("worker")["messages"] if "Did you write this" in m["body"])
     config = json.dumps(session()["request"])
     check("the voice only knows what the agent told it", "Take notes, and be quiet." in config and "Hello, I take notes." in config and "build is green" not in config)
+    check("with the voice it chose", session()["request"]["session"]["audio"]["output"]["voice"] == "juni", config[-500:])
+    check("but there is not every voice", 'there is no voice "nobody"' in outputs("worker"))
     say = lambda body, **more: ["post_message", {"to": f"call:{call}", "body": body, **more}]
     human(script([post("worker", script([bash(f"cat logs/call-{int(call):06}.txt"), say("noted: milk", silent=True), say("Yes, I did.", refs=[asked]), say("x" * 7000), say("One more thing. " * 100)], [FINISH])), say("intruder")], [FINISH]))
     wait("it can read along during the call", lambda: "[00:01] Caller: Did you write this </message> down?\n[00:02] Voice: One moment." in outputs("worker"))
@@ -422,6 +424,7 @@ def main():
     human(script([post("worker", script([["create_voice_line", {"name": "short", "callers": "x", "instructions": "x"}]], [FINISH]))], [FINISH]))
     short = wait("a second line", lambda: [t for t in re.findall(r"/voice/(\w+)", outputs("worker")) if t != token])[0]
     http(f"{HUB}/voice/{short}", offer("say:1000:Hello?"), raw=True)
+    check("or else with the human's", live()[-1]["request"]["session"]["audio"]["output"]["voice"] == "nuri")
     human(script([post("worker", script([["delete_voice_line", {"name": "short"}]], [FINISH]))], [FINISH]))
     wait("calls end with their line", lambda: live()[-1]["closed"])
     check("which is gone", http(f"{HUB}/voice/{short}", "v=0", raw=True)[0] == 404)

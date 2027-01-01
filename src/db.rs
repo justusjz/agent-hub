@@ -160,7 +160,7 @@ fn inbox(r: &Row) -> rusqlite::Result<Inbox> {
     Ok(Inbox { token: r.get(0)?, agent_id: r.get(1)?, name: r.get(2)?, description: r.get(3)? })
 }
 
-const LINE: &str = "token, agent_id, name, callers, instructions, greeting, update_minutes";
+const LINE: &str = "token, agent_id, name, callers, instructions, greeting, update_minutes, voice";
 
 fn line(r: &Row) -> rusqlite::Result<Line> {
     Ok(Line {
@@ -171,6 +171,7 @@ fn line(r: &Row) -> rusqlite::Result<Line> {
         instructions: r.get(4)?,
         greeting: r.get(5)?,
         update_minutes: r.get(6)?,
+        voice: r.get(7)?,
     })
 }
 
@@ -214,6 +215,9 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "images")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")?;
+    }
+    if db.table_exists(None, "voice_lines")? && !db.column_exists(None, "voice_lines", "voice")? {
+        db.execute_batch("ALTER TABLE voice_lines ADD COLUMN voice TEXT NOT NULL DEFAULT ''")?;
     }
     Ok(())
 }
@@ -684,9 +688,9 @@ impl Db {
 
     pub fn create_line(&self, l: &Line) -> Result<()> {
         let created = self.exec(
-            "INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting, update_minutes)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND state != 'destroyed')",
-            params![l.token, l.agent_id, l.name, l.callers, l.instructions, l.greeting, l.update_minutes],
+            "INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting, update_minutes, voice)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND state != 'destroyed')",
+            params![l.token, l.agent_id, l.name, l.callers, l.instructions, l.greeting, l.update_minutes, l.voice],
         )?;
         ensure!(created == 1, "the agent was destroyed");
         Ok(())
@@ -1018,7 +1022,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -1026,6 +1030,7 @@ mod tests {
         db.execute_batch(
             "INSERT INTO agents (id, name, brief, budget, disk_limit, created_at) VALUES (1, 'root', '', 1, 1, 0);
              INSERT INTO webhooks (token, agent_id, name) VALUES ('t', 1, 'ci');
+             INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting) VALUES ('v', 1, 'phone', '', '', '');
              INSERT INTO messages (via, to_id, body, created_at) VALUES ('webhook:ci', 1, 'hi', 0);",
         )
         .unwrap();
@@ -1034,6 +1039,7 @@ mod tests {
             let db = Db::open(&path).unwrap();
             assert_eq!(db.since_dream(1).unwrap(), (0, 0));
             assert_eq!(db.inbox("t").unwrap().unwrap().name, "ci");
+            assert_eq!(db.line("v").unwrap().unwrap().voice, "");
             assert_eq!(db.search(1, "", &[], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
         }
         std::fs::remove_file(&path).unwrap();

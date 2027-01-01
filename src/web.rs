@@ -310,6 +310,7 @@ async fn model_list(State(hub): S) -> Reply {
         "models": hub.db.models()?,
         "usage": usage.collect::<serde_json::Map<_, _>>(),
         "voice": hub.db.voice()?, // without its key
+        "voices": voice::VOICES,
         "voice_cost": hub.db.voice_cost()?,
         "known": models::KNOWN.map(|(name, .., limit)| json!({"name": name, "price": models::list_price(name), "context_limit": limit})),
     })))

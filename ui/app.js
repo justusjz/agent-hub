@@ -476,28 +476,22 @@ function editModel(provider, m, known) {
   }))
 }
 
-// Every voice speaks all languages, but sounds like a native speaker in one.
-const voices = {
-  English: 'marin cedar gleam meridian halo vesper pearl ripple willow stone aabha delta cinder beacon quartz', German: 'nuri juni flitz', Spanish: 'senda lino luciernaga destello calandria hornero compas',
-  French: 'brise sillage', Portuguese: 'bossa tempo', Arabic: 'yomna nader', Hindi: 'nira', Japanese: 'harema shida', Korean: 'noeul sandeul', Mandarin: 'bailin tanyang', Turkish: 'yaz orkun',
-}
-
-function editVoice(v) {
+function editVoice(voices, v) {
   const key = input({ type: 'password', autocomplete: 'new-password', required: !v, autofocus: true, placeholder: v ? 'unchanged' : '' })
-  const offered = el('datalist', { id: 'voices' }, ...Object.entries(voices).flatMap(([language, names]) => names.split(' ').map(value => el('option', { value }, language))))
+  const offered = el('datalist', { id: 'voices' }, ...voices.flatMap(([language, names]) => names.split(' ').map(value => el('option', { value }, language))))
   const voice = input({ value: v?.voice || 'marin', required: true })
   voice.setAttribute('list', 'voices')
   const model = input({ value: v?.model || 'gpt-live-1.2', required: true })
   const price = input({ type: 'number', step: 'any', min: 0, required: true, value: v?.price ?? 0.05 })
   const url = input({ value: v?.url || '', placeholder: 'https://api.openai.com' })
   openForm('Voice', 'Calls use GPT-Live by OpenAI, which gets the sound, and the chat with root when you call. Agents keep their own models.', [
-    field('OpenAI API key', key), el('label', {}, 'Voice', voice, offered, el('span', { className: 'dim' }, 'For example nuri, juni or flitz for German. All of them speak every language.')),
+    field('OpenAI API key', key), el('label', {}, 'Voice', voice, offered, el('span', { className: 'dim' }, 'For example nuri, juni or flitz for German. All of them speak every language. Agents can choose others for their voice lines.')),
     div('pair', field('Model', model), field('USD per minute', price)), field('URL. Empty for OpenAI itself', url),
   ], () => api('/voice', { key: key.value, voice: voice.value.trim(), model: model.value.trim(), price: +price.value, url: url.value.trim() }))
 }
 
 async function showModels() {
-  const { providers, models, usage, known, voice, voice_cost } = await api('/models')
+  const { providers, models, usage, known, voice, voices, voice_cost } = await api('/models')
   const change = (path, body) => () => act(() => api(path, body || {}))
   const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
   const row = (p, m) => {
@@ -527,9 +521,9 @@ async function showModels() {
         button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
       ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),
-    section('Voice', !voice && el('button', { className: 'quiet', onclick: () => editVoice() }, 'Set up'),
+    section('Voice', !voice && el('button', { className: 'quiet', onclick: () => editVoice(voices) }, 'Set up'),
       voice ? div('meta', el('span', {}, `${voice.model}, voice ${voice.voice}`), el('span', {}, `$${voice.price} per minute`), voice_cost > 0 && el('span', {}, `${usd(voice_cost)} in 7 days`),
-        button('Change', () => editVoice(voice)), button('Delete', remove('/voice/delete', 'the voice settings')))
+        button('Change', () => editVoice(voices, voice)), button('Delete', remove('/voice/delete', 'the voice settings')))
         : el('p', { className: 'dim' }, 'With an OpenAI API key, you can talk to root, and agents can create voice lines for calls with others.')),
   ]
 }
@@ -578,7 +572,7 @@ async function showAgent(id, agents) {
       })))) : el('p', { className: 'dim' }, 'None. The agent can use secrets but never sees them.')),
     d.tasks.length > 0 && section('Running commands', null, table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(clock(t.started_at)), cell(el('code', {}, t.command.slice(0, 200))))))),
     d.inboxes.length > 0 && section('Inboxes', null, table(['Name', 'For'], d.inboxes.map(i => el('tr', {}, cell(el('b', {}, i.name)), cell(i.description))))),
-    d.voice_lines.length > 0 && section('Voice lines', null, table(['Name', 'Callers', 'Updates'], d.voice_lines.map(l => el('tr', {}, cell(el('b', {}, l.name)), cell(l.callers), cell(l.update_minutes ? `every ${l.update_minutes} min` : 'when needed'))))),
+    d.voice_lines.length > 0 && section('Voice lines', null, table(['Name', 'Callers', 'Voice', 'Updates'], d.voice_lines.map(l => el('tr', {}, cell(el('b', {}, l.name)), cell(l.callers), cell(l.voice || 'default'), cell(l.update_minutes ? `every ${l.update_minutes} min` : 'when needed'))))),
     d.voice_calls.length > 0 && section('Calls', null, table(['Started', 'With', 'Minutes', 'Cost', ''], d.voice_calls.map(c => el('tr', {}, cell(time(c.started_at)), cell(c.line || 'you'),
       cell((c.seconds / 60).toFixed(1)), cell(usd(c.cost)), cell(!c.ended_at && button('Hang up', () => act(() => api(`/calls/${c.id}/end`, {})))))))),
     section('Runs', null, d.runs.length ? table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
@@ -627,6 +621,27 @@ let ready = false    // whether we know that there is a model
 
 const isAtEnd = () => innerHeight + scrollY >= document.body.scrollHeight - 40
 
+/// Call the result after a change, to keep the messages on the screen where they are. Not every browser does that.
+function keepPlace() {
+  const top = e => e.getBoundingClientRect().top
+  const visible = [...main.querySelectorAll(':scope > article')].filter(e => e.getBoundingClientRect().bottom > 120 && top(e) < innerHeight).map(e => [e.id, top(e)])
+  return () => {
+    const [id, before] = visible.find(([id]) => $(id)) || []
+    if (id) scrollBy(0, top($(id)) - before)
+  }
+}
+
+/// Replaces only what is between the equal parts at the start and at the end.
+function update(next) {
+  const old = [...main.children]
+  let [start, end] = [0, 0]
+  while (start < Math.min(old.length, next.length) && old[start].isEqualNode(next[start])) start++
+  while (end < Math.min(old.length, next.length) - start && old.at(-1 - end).isEqualNode(next.at(-1 - end))) end++
+  const after = old[old.length - end] || null
+  for (const e of old.slice(start, old.length - end)) e.remove()
+  for (const e of next.slice(start, next.length - end)) main.insertBefore(e, after)
+}
+
 async function show(force) {
   const mine = ++turn
   if (!ready) {
@@ -642,6 +657,7 @@ async function show(force) {
     : kind === 'open' ? showOpen(open) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
   if (mine !== turn) return // the user has moved on
   if (offline) { offline = false; toast('Connected again') }
+  const [atEnd, restore] = [isAtEnd(), keepPlace()]
   $('composer').hidden = !isMessages
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isMessages ? '' : kind === 'models' ? '#models' : '#agents')))
   const waiting = open.filter(m => m.via !== 'human').length
@@ -653,19 +669,20 @@ async function show(force) {
   $('today').hidden = !root
   if (root) $('today').replaceChildren(el('span', {}, el('b', {}, usd(root.spent)), ' today'), meter(root.spent, root.budget))
   const next = el('main', {}, ...view.filter(Boolean))
-  if (!force && next.innerHTML === shown) return
-  const atEnd = isAtEnd()
+  if (!force && next.innerHTML === shown) return restore()
   shown = next.innerHTML
   // Parts that did not change stay, which keeps selected text and scroll positions. Not on pages
   // whose buttons hold data that may have changed.
-  const old = isMessages || kind === 'r' ? [...main.children] : []
-  main.replaceChildren(...[...next.children].map((e, i) => old[i]?.isEqualNode(e) ? old[i] : e))
+  if (isMessages || kind === 'r') update([...next.children])
+  else main.replaceChildren(...next.children)
   if (kind === 'm') {
     const m = $('m' + id)
     m?.classList.add('target')
     if (force === 'moved') m?.scrollIntoView({ block: 'center' })
+    else restore()
   } else if (isChat && (followEnd || atEnd)) scrollTo(0, document.body.scrollHeight)
   else if (force === 'moved') scrollTo(0, 0)
+  else restore()
   followEnd = false
 }
 
@@ -674,5 +691,13 @@ const refresh = how => show(how).catch(e => {
   if (e.message !== 'Log in first') toast(e.message, { bad: true, seconds: 0 })
 })
 onhashchange = () => { followEnd = !location.hash; refresh('moved') }
+// Nothing changes for the browser if the chat is already open, except that it goes to the top.
+document.addEventListener('click', e => {
+  if (!e.target.closest('a[href="#"]') || location.hash || e.ctrlKey || e.metaKey || e.shiftKey) return
+  e.preventDefault()
+  scrollTo(0, document.body.scrollHeight)
+  followEnd = true
+  refresh('moved')
+})
 setInterval(() => { if (!document.hidden) refresh() }, 3000)
 refresh('moved')
