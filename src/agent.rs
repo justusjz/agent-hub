@@ -208,6 +208,17 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
     if !tasks.is_empty() {
         s += &format!("\n<background-tasks>\n{tasks}\n</background-tasks>\n");
     }
+    if me.parent_id.is_none() && hub.cfg.parent_url.is_none() {
+        let unanswered = db.unanswered()?;
+        if !unanswered.is_empty() {
+            s += "\n<unanswered-by-the-human>\n";
+            for m in unanswered.iter().rev().take(50).rev() {
+                let start: String = m.body.chars().take(150).collect();
+                s += &format!("#{} {}: {}\n", m.id, crate::time(m.created_at), start.replace('\n', " "));
+            }
+            s += "</unanswered-by-the-human>\n";
+        }
+    }
     let open = db.deliver(me.id, false)?;
     s += "\nYour unfinished messages:\n";
     for m in &open {

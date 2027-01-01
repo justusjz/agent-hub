@@ -99,7 +99,8 @@ pub fn definitions() -> Vec<BetaTool> {
         ),
         (
             "finish_messages",
-            "Mark messages to you as finished. They will not be shown to you again.",
+            "Mark messages to you as finished. They will not be shown to you again. The root agent can also give the numbers \
+             of messages to the human, once the human has dealt with them without referring to them, for example in a call.",
             json!({"ids": {"type": "array", "items": {"type": "integer"}}}),
             vec!["ids"],
         ),
@@ -339,7 +340,8 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             let i: Ids = parse(input)?;
             let mut unknown = vec![];
             for id in i.ids {
-                if !db.finish(Some(me.id), id)? {
+                // Root knows from calls what the human has answered.
+                if !db.finish(Some(me.id), id)? && !(me.parent_id.is_none() && db.finish(None, id)?) {
                     unknown.push(id);
                 }
             }

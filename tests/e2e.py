@@ -371,6 +371,19 @@ def main():
     wait("root learns what it missed", lambda: any("with the human is over" in m["body"] and "You don't have this part yet:\nHuman: Remember the milk." in m["body"] and "Hello" not in m["body"] for m in details("root")["messages"]))
     check("the call is billed", root_call()["seconds"] == 120 and root_call()["cost"] == 1 and root_call()["ended_at"])
 
+    human(script([post("parent", "Shall I order milk?"), ["finish_messages", {"ids": [-1]}]], [FINISH]))
+    question = wait("a question after the call", lambda: told("Shall I order milk?"))["id"]
+    call_root("say:1000:Yes, order it.", "bye:")
+    config = lambda: live()[1]["request"]["session"]
+    check("the next call knows that it is unanswered and new", re.search(rf"\[#{question}, just now, new since the last call\]\nShall I order milk", config()["instructions"])
+          and "how many messages are unanswered" in config()["input"][-1]["content"][0]["text"], config()["instructions"][-1500:])
+    human(script([["finish_messages", {"ids": [question]}], FINISH]))
+    wait("root marks what was answered in a call", lambda: told("Shall I order milk?")["handled_at"])
+    check("it knows which ones are", re.search(rf"<unanswered-by-the-human>.*#{question} [^#]*: Shall I order milk", seen()))
+
+    human(script([post("worker", script([["finish_messages", {"ids": [told("The build is green.")["id"]]}], FINISH]))], [FINISH]))
+    wait("other agents cannot do that", lambda: "these are not messages to you" in outputs("worker"))
+
     budget = lambda usd: http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"budget": usd})
     budget(50)
     human(script([post("worker", script([["create_voice_line", {"name": "meeting", "callers": "strangers in a meeting", "instructions": "Take notes, and be quiet.", "greeting": "Hello, I take notes."}]], [FINISH]))], [FINISH]))

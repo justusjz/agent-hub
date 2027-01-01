@@ -64,9 +64,10 @@ Set up *Voice* on the page *Models* with an OpenAI API key. Then *Talk* next to 
 
 [GPT-Live](https://developers.openai.com/api/docs/guides/live) listens and speaks, and the sound goes directly
 between it and your browser. It is only the voice: when it needs root, the hub posts what was said as a message
-from you, and everything root posts to you is read out. It is all in the chat as well. At the start of a call
-with root, OpenAI gets the last messages of the chat and the list of agents. It gets nothing of that on other
-voice lines, only what the agent wrote for it.
+from you, and everything root posts to you is read out. It is all in the chat as well. The voice also knows
+what you have not answered yet, and root marks what you deal with in a call as done. At the start of a call
+with root, OpenAI gets the last and the unanswered messages of the chat and the list of agents. It gets nothing
+of that on other voice lines, only what the agent wrote for it.
 
 With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,
 for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The agent

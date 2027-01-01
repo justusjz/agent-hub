@@ -218,6 +218,8 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
                 let now = crate::time(now());
                 instructions += &format!("\nThe agents below root when this call started, {now}. Delegate if the state now matters.\n\n{overview}\n");
             }
+            let unanswered = unanswered(hub, agent)?;
+            instructions += &unanswered;
             let mut messages = hub.db.human_messages(i64::MAX, 12, false)?;
             messages.reverse();
             for m in messages {
@@ -227,7 +229,15 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
                     input.push(json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]}));
                 }
             }
-            Some("The human just called. Greet them right away in a few words, in the language they write in, then pause and listen.".into())
+            let news = if unanswered.is_empty() {
+                ""
+            } else {
+                " Say in the same breath how many messages are unanswered and, in one short sentence, what the most important \
+                 ones are about, those marked as new first. Offer to go through them."
+            };
+            Some(format!(
+                "The human just called. Greet them right away in a few words, in the language they write in.{news} Then pause and listen."
+            ))
         }
     };
     if let Some(text) = greeting {
@@ -243,6 +253,47 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
         "delegation": {"type": "client"},
         "client": {"data_channel": {"allowed_client_events": [], "allowed_server_events": events.map(|e| json!({"type": e}))}},
     }))
+}
+
+/// Tells the voice what the human has not reacted to yet.
+fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
+    const SHOWN: usize = 20;
+    let (open, last_call) = (hub.db.unanswered()?, hub.db.last_human_call()?);
+    if open.is_empty() {
+        return Ok(String::new());
+    }
+    let mut s = format!(
+        "\nThe human has not answered these {} messages yet, oldest first. Some only inform and need no answer. You cannot mark \
+         them as answered, but root does so when it reads what was said here. If the human answers one, delegate, and make clear in \
+         your words which one it is about. The line before each message is for you, so don't read it out.\n",
+        open.len()
+    );
+    if open.len() > SHOWN {
+        s += &format!("Only the last {SHOWN} are shown. Root knows the others.\n");
+    }
+    for m in &open[open.len().saturating_sub(SHOWN)..] {
+        let new = if last_call.is_some_and(|t| m.created_at > t) { ", new since the last call" } else { "" };
+        let mut text: String = secrets::hide(hub, agent, m.body.clone())?.chars().take(600).collect();
+        if m.body.chars().count() > 600 {
+            text += " [cut off, root knows the rest]";
+        }
+        if !m.images.is_empty() {
+            text += " [with images]";
+        }
+        s += &format!("\n[#{}, {}{new}]\n{text}\n", m.id, ago(now() - m.created_at));
+    }
+    Ok(s)
+}
+
+/// Not a time of day, because the hub does not know the human's time zone.
+fn ago(seconds: i64) -> String {
+    let (n, unit) = match seconds {
+        ..120 => return "just now".into(),
+        120..7200 => (seconds / 60, "minutes"),
+        7200..172_800 => (seconds / 3600, "hours"),
+        _ => (seconds / 86400, "days"),
+    };
+    format!("{n} {unit} ago")
 }
 
 /// One call, from the hub's side.
@@ -484,8 +535,10 @@ impl Conversation {
         let who = self.caller();
         let silent = self.transcript.0.is_empty();
         let rest = self.transcript.take_new(who);
-        // After talking to the human, root only needs to know if it missed something.
-        let tell = if self.line.is_some() { !silent } else { rest.as_ref().is_some_and(|r| r.by_caller) };
+        // After talking to the human, root only needs to know if it missed something, which can also be that the
+        // human heard a message that was still unanswered.
+        let missed = rest.as_ref().is_some_and(|r| r.by_caller) || rest.is_some() && !hub.db.unanswered()?.is_empty();
+        let tell = if self.line.is_some() { !silent } else { missed };
         if tell && hub.db.agent(self.agent)?.state != "destroyed" {
             let rest = rest.map_or("You already have everything that was said.".into(), |r| format!("You don't have this part yet:\n{}", r.text));
             hub.post(From::Call(self.id), Some(self.agent), &over(self.id, self.line.as_ref().map(|l| l.name.as_str()), reason, &rest), &[])?;
@@ -696,6 +749,11 @@ mod tests {
         assert_eq!(said.text, "Voice: ... , go on.");
         t.add(true, 65_000, 66_000, "Hello?");
         assert_eq!(t.all("Human"), "[00:01] Human: I'd like to change it.\n[00:01] Voice: Sure, go on.\n[01:05] Human: Hello?\n");
+    }
+
+    #[test]
+    fn times_are_relative() {
+        assert_eq!([5, 600, 7200, 200_000].map(ago), ["just now", "10 minutes ago", "2 hours ago", "2 days ago"]);
     }
 
     #[test]

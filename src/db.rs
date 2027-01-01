@@ -615,6 +615,14 @@ impl Db {
         self.query(&sql, params![before, limit, open], message)
     }
 
+    /// What the human has neither answered nor marked as done, oldest first.
+    pub fn unanswered(&self) -> Result<Vec<Message>> {
+        let sql = format!(
+            "SELECT {MESSAGE} FROM messages WHERE to_id IS NULL AND to_url IS NULL AND handled_at IS NULL ORDER BY id"
+        );
+        self.query(&sql, [], message)
+    }
+
     /// Messages to the outside that ntfy or the parent hub has not accepted yet.
     pub fn outbox(&self) -> Result<Vec<Message>> {
         let sql = format!("SELECT {MESSAGE} FROM messages WHERE to_id IS NULL AND to_url IS NULL AND delivered_at IS NULL ORDER BY id LIMIT 20");
@@ -721,6 +729,11 @@ impl Db {
     /// The last calls of an agent, newest first.
     pub fn voice_calls(&self, agent: i64) -> Result<Vec<VoiceCall>> {
         self.query(&format!("SELECT {CALL} FROM voice_calls WHERE agent_id = ?1 ORDER BY id DESC LIMIT 20"), [agent], call)
+    }
+
+    /// When the human's last call ended.
+    pub fn last_human_call(&self) -> Result<Option<i64>> {
+        Ok(self.query("SELECT max(ended_at) FROM voice_calls WHERE line IS NULL", [], |r| r.get(0))?[0])
     }
 
     /// Calls in progress, of all agents.
@@ -961,6 +974,21 @@ mod tests {
         assert_eq!(ids(db.search(root, "deploy", &[], 10).unwrap()), [a]);
         assert_eq!(ids(db.search(child, "", &[a], 10).unwrap()), [a]);
         assert!(db.search(root, "", &[b], 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unanswered_messages() {
+        let (db, root, child, _) = db();
+        let first = db.post(From::Agent(root), None, "a question", &[], &[]).unwrap();
+        let second = db.post(From::Hub, None, "a problem", &[], &[]).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
+        db.post_outside(root, "call:1", "hi", &[]).unwrap();
+        let ids = || db.unanswered().unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(), [first, second]);
+        assert!(db.finish(None, first).unwrap());
+        assert_eq!(ids(), [second]);
+        assert!(db.last_human_call().unwrap().is_none());
     }
 
     #[test]
