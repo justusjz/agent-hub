@@ -49,6 +49,9 @@ class Handler(BaseHTTPRequestHandler):
         r = json.loads(self.rfile.read(int(self.headers["content-length"])))
         with lock:
             check(r)
+            used = (self.headers["authorization"], self.headers["x-api-key"], r["model"])
+            if used[:2] != ("Bearer test", "test") or used[2] not in ("other-model", "claude-opus-5-6") or "fallbacks" in r:
+                problems.append(f"wrong credentials, model or options: {used}")
             requests.append(r)
             n = len(requests)
         # Every reply so far did one turn. New scripts can arrive at any time and are appended.

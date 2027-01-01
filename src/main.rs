@@ -69,9 +69,15 @@ async fn main() -> Result<()> {
     if db.root()?.is_none() {
         db.create_agent(None, "root", ROOT_BRIEF, cfg.root_budget, cfg.agent_disk)?;
     }
+    let key = std::env::var("ANTHROPIC_API_KEY").context("ANTHROPIC_API_KEY is not set")?;
+    let mut api = anthropic::Client::builder().api_key(&key);
+    if let Some(url) = &cfg.api_url {
+        // The key is sent as a bearer token. Some other servers expect it in this header.
+        api = api.base_url(url).default_header("x-api-key", &key);
+    }
     let hub = Arc::new(Hub {
         db,
-        api: anthropic::Client::from_env().context("ANTHROPIC_API_KEY")?,
+        api: api.build().context("settings of the model API")?,
         http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
         wake: Notify::new(),
         outbox: Notify::new(),

@@ -7,7 +7,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = tempfile.mkdtemp(prefix="agent-hub-test-")
 HUB, NTFY, API = "http://127.0.0.1:18080", "http://127.0.0.1:18081", "http://127.0.0.1:18082"
 PASSWORD = "test-password-0123456789"
-env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", ANTHROPIC_API_KEY="test", PASSWORD=PASSWORD)
+env = dict(os.environ, DATA_DIR=DATA, HUB_DOMAIN="hub.localhost", ANTHROPIC_API_KEY="test", MODEL="other-model", MODEL_PRICE="4,0.2,5,20", PASSWORD=PASSWORD)
 COMPOSE = ["docker", "compose", "-p", "agent-hub-test", "--project-directory", ROOT,
            "-f", f"{ROOT}/docker-compose.yml", "-f", f"{ROOT}/tests/docker-compose.yml"]
 cookie, failed = None, 0

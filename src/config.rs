@@ -10,6 +10,8 @@ pub struct Config {
     pub password: String,
     pub model: String,
     pub effort: String,
+    /// Not Anthropic's own API, but something compatible with it.
+    pub api_url: Option<String>,
     pub price: Price,
     pub root_budget: f64,
     pub agent_budget: f64,
@@ -119,6 +121,7 @@ impl Config {
             password,
             model,
             effort,
+            api_url: var("ANTHROPIC_BASE_URL"),
             price,
             root_budget: or("ROOT_BUDGET", 20.0)?,
             agent_budget: or("AGENT_BUDGET", 5.0)?,

@@ -44,6 +44,9 @@ described at its top into `.env` next to it, and run `docker compose up -d`.
 To update, run `docker compose pull && docker compose up -d`. If there is a new agent image, the hub
 recreates the containers. All other settings are listed in the compose file.
 
+To use another endpoint that is compatible with the Anthropic API, see the top of the compose file. Budgets
+are calculated from `MODEL_PRICE` then.
+
 The default model, Claude Opus 5.6, requires 30-day data retention in your Anthropic organization.
 
 ## Secrets

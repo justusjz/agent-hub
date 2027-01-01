@@ -50,7 +50,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
     for tool in tools::definitions() {
         params = params.add_tool(tool);
     }
-    if !hub.cfg.model.contains("haiku") {
+    if hub.cfg.api_url.is_none() && !hub.cfg.model.contains("haiku") {
         // If a safety classifier declines, the API answers with another model.
         params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
     }
