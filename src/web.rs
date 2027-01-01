@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{From, today},
-    docker,
+    docker, images,
     models::{self, Model, Provider},
     notes, secrets,
 };
@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -41,12 +42,13 @@ impl IntoResponse for Error {
 pub fn router(hub: Arc<Hub>) -> Router {
     let file = |kind: &'static str, body: &'static str| {
         get(move || async move {
-            let policy = "default-src 'self'; img-src data:; frame-ancestors 'none'";
+            let policy = "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'";
             ([(header::CONTENT_TYPE, kind), (header::CONTENT_SECURITY_POLICY, policy)], body)
         })
     };
     let api = Router::new()
-        .route("/messages", get(messages).post(post_message))
+        .route("/messages", get(messages).post(post_message).layer(DefaultBodyLimit::max(70 << 20))) // with images
+        .route("/images/{name}", get(image))
         .route("/messages/{id}/done", post(done))
         .route("/agents", get(agents))
         .route("/agents/{id}", get(agent))
@@ -131,19 +133,34 @@ struct NewMessage {
     body: String,
     #[serde(default)]
     refs: Vec<i64>,
+    /// Files in base64.
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 async fn post_message(State(hub): S, Json(m): Json<NewMessage>) -> Reply {
-    if m.body.trim().is_empty() {
+    if m.body.trim().is_empty() && m.images.is_empty() {
         return Err(Error(StatusCode::BAD_REQUEST, "the message is empty".into()));
     }
     let root = hub.db.root()?.ok_or_else(|| anyhow::anyhow!("no root agent"))?;
-    let id = hub.post(From::Human, Some(root.id), &m.body, &m.refs)?;
+    let files = m.images.iter().map(|i| BASE64_STANDARD.decode(i)).collect::<Result<_, _>>()?;
+    let images = images::store(&hub, Some(root.id), files).await.map_err(bad)?;
+    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images)?;
     // Answering a message finishes it.
     for r in m.refs {
         hub.db.finish(None, r)?;
     }
     Ok(Json(json!({"id": id})))
+}
+
+async fn image(State(hub): S, Path(name): Path<String>) -> Result<Response, Error> {
+    let (kind, bytes) = images::stored(&hub, &name).await.map_err(|e| Error(StatusCode::NOT_FOUND, e.to_string()))?;
+    let headers = [
+        (header::CONTENT_TYPE, kind),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::CACHE_CONTROL, "private, max-age=31536000, immutable"),
+    ];
+    Ok((headers, bytes).into_response())
 }
 
 async fn done(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {

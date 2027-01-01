@@ -2,7 +2,7 @@
 
 use crate::{
     Hub,
-    db::{Agent, From},
+    db::{Agent, Message},
     docker, images,
     log::Log,
     models::{self, MAX_TOKENS, Model},
@@ -38,13 +38,15 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
     let Some((model, provider)) = models::of(&hub, &me)? else { return Ok(Outcome::NoModel) };
     let api = provider.client()?;
     docker::ensure(&hub, &me).await?;
-    let first = secrets::hide(&hub, me.id, context(&hub, &me, &model).await?)?;
+    let mut images = 0;
+    let (first, messages) = context(&hub, &me, &model).await?;
+    let mut first = vec![BetaContentBlockParam::text(secrets::hide(&hub, me.id, first)?)];
+    first.extend(images::of_new(&hub, &messages, &mut images).await?);
     let log = Log::create(&hub, me.id, run)?;
-    log.add("hub", &[BetaContentBlockParam::text(&first)])?;
+    log.add("hub", &first)?;
 
     let mut params = model.request(&provider, BetaMessageParam::user(first))?;
     let mut cut_off = 0;
-    let mut images = 0;
     let mut context_full = false;
     loop {
         if let Some(a) = hub.db.over_budget(me.id)? {
@@ -96,9 +98,6 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             }
             Some(BetaStopReason::EndTurn | BetaStopReason::StopSequence) => {
                 finished = true;
-                if !context_full {
-                    answer_human(&hub, &me, &reply)?; // otherwise, the fresh run will answer
-                }
                 if !reply.content.is_empty() {
                     params = params.add_message(reply);
                 }
@@ -127,6 +126,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             let text = secrets::hide(&hub, me.id, format!("New message:\n{}", hub.render(&me, m)?))?;
             next.push(BetaContentBlockParam::text(text));
         }
+        next.extend(images::of_new(&hub, &new, &mut images).await?);
         if used > model.context_limit * 5 / 4 {
             return Ok(Outcome::ContextFull);
         }
@@ -143,25 +143,8 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 }
 
 /// Everything an agent knows when it wakes up.
-/// Models like to answer in their last text instead of posting it, which nobody would see. If the human
-/// wrote and got no answer yet, the text is the answer. Parents get none, because every message wakes them.
-fn answer_human(hub: &Hub, me: &Agent, reply: &BetaMessage) -> Result<()> {
-    if me.parent_id.is_some() {
-        return Ok(());
-    }
-    let texts = reply.content.iter().filter_map(|b| match b {
-        BetaContentBlock::Text(t) => Some(t.text.trim()),
-        _ => None,
-    });
-    let text = texts.collect::<Vec<_>>().join("\n\n");
-    let unanswered = hub.db.unanswered(me.id)?;
-    if !text.is_empty() && !unanswered.is_empty() {
-        hub.post(From::Agent(me.id), None, &secrets::hide(hub, me.id, text)?, &unanswered)?;
-    }
-    Ok(())
-}
-
-async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
+/// What an agent sees first, and the messages in it.
+async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Message>)> {
     let db = &hub.db;
     // Read inside the container: on the host, MEMORY.md could be a symlink to the hub's own files.
     let script = format!("head -c 10M MEMORY.md 2>/dev/null | wc -c; head -c {MEMORY_SHOWN} MEMORY.md 2>/dev/null");
@@ -178,7 +161,7 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
              Message numbers in them belong to the other hub.\n"
                 .into()
         }
-        None => "You are the root agent. Your parent is the human.\n".into(),
+        None => "You are the root agent. Your parent is the human, who ONLY sees what you send with post_message to \"parent\".\n".into(),
     };
     s += &format!("Spent today: ${:.2} of ${:.2}.\n", db.spent_today(me.id)?, me.budget);
     s += &format!("You run on the model {:?}. Your container has {} GB of RAM.\n", model.name, hub.memory_limit(me));
@@ -221,7 +204,7 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
     if open.is_empty() {
         s += "(none)\n";
     }
-    Ok(s)
+    Ok((s, open))
 }
 
 /// Saves what the call cost. Returns the size of the context so far, in tokens.

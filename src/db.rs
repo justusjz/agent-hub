@@ -34,6 +34,11 @@ pub struct Message {
     pub to_url: Option<String>,
     pub body: String,
     pub refs: Vec<i64>,
+    /// File names, see images.rs.
+    pub images: Vec<String>,
+    /// The recipient has not seen it before.
+    #[serde(skip)]
+    pub new: bool,
     pub created_at: i64,
     pub handled_at: Option<i64>,
 }
@@ -78,7 +83,7 @@ pub fn today() -> i64 {
 }
 
 const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id, memory_limit";
-const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url";
+const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url, images, delivered_at IS NULL";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT ?1 UNION ALL SELECT a.id FROM agents a JOIN tree ON a.parent_id = tree.id)";
@@ -110,6 +115,8 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         created_at: r.get(6)?,
         handled_at: r.get(7)?,
         to_url: r.get(8)?,
+        images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        new: r.get(10)?,
     })
 }
 
@@ -156,6 +163,9 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "memory_limit")? {
         db.execute_batch("ALTER TABLE agents ADD COLUMN memory_limit REAL")?;
+    }
+    if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "images")? {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")?;
     }
     Ok(())
 }
@@ -470,7 +480,7 @@ impl Db {
 
     // --- messages ---
 
-    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
+    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String]) -> Result<i64> {
         let (from_id, via) = match from {
             From::Agent(id) => (Some(id), None),
             From::Human => (None, Some("human".to_string())),
@@ -480,8 +490,8 @@ impl Db {
         };
         let db = self.0.lock().unwrap();
         db.execute(
-            "INSERT INTO messages (from_id, via, to_id, body, refs, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![from_id, via, to, body, serde_json::to_string(refs)?, now()],
+            "INSERT INTO messages (from_id, via, to_id, body, refs, images, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![from_id, via, to, body, serde_json::to_string(refs)?, serde_json::to_string(images)?, now()],
         )?;
         Ok(db.last_insert_rowid())
     }
@@ -515,14 +525,6 @@ impl Db {
             )?;
         }
         Ok(messages)
-    }
-
-    /// Messages from the human that the agent has seen, but after which it did not post anything to the human.
-    pub fn unanswered(&self, agent: i64) -> Result<Vec<i64>> {
-        let sql = "SELECT id FROM messages WHERE to_id = ?1 AND via = 'human' AND delivered_at IS NOT NULL
-                   AND id > (SELECT coalesce(max(id), 0) FROM messages WHERE from_id = ?1 AND to_id IS NULL AND to_url IS NULL)
-                   ORDER BY id";
-        self.query(sql, [agent], |r| r.get(0))
     }
 
     pub fn undelivered(&self, to: i64) -> Result<i64> {
@@ -736,8 +738,8 @@ mod tests {
     fn new_messages_wake_and_open_ones_do_not() {
         let (db, root, child, _) = db();
         assert!(runnable(&db).is_empty());
-        let m = db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
-        db.post(From::Human, Some(root), "hi", &[]).unwrap();
+        let m = db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[]).unwrap();
         assert_eq!(runnable(&db), [root, child]);
 
         assert_eq!(db.deliver(child, false).unwrap().len(), 1);
@@ -754,7 +756,7 @@ mod tests {
     fn a_long_queue_is_delivered_in_parts() {
         let (db, root, ..) = db();
         for i in 0..70 {
-            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[]).unwrap();
+            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[], &[]).unwrap();
         }
         assert_eq!(db.deliver(root, false).unwrap().len(), 50);
         assert_eq!(db.deliver(root, true).unwrap().len(), 20);
@@ -764,7 +766,7 @@ mod tests {
     #[test]
     fn retry_and_stop() {
         let (db, _, child, _) = db();
-        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[]).unwrap();
+        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[], &[]).unwrap();
         db.retry(child, now() + 100, 1).unwrap();
         assert!(runnable(&db).is_empty()); // waits even though there is a new message
         db.stop(child).unwrap();
@@ -795,7 +797,7 @@ mod tests {
     fn destroying_frees_the_name() {
         let (db, root, child, grandchild) = db();
         db.create_inbox(&inbox(grandchild)).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
         db.destroy(child).unwrap();
         assert!(db.child(root, "child").is_err());
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
@@ -811,8 +813,8 @@ mod tests {
     #[test]
     fn search_is_limited_to_own_messages() {
         let (db, root, child, grandchild) = db();
-        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[]).unwrap();
-        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a]).unwrap();
+        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[], &[]).unwrap();
+        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a], &[]).unwrap();
         let ids = |v: Vec<Message>| v.iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(db.search(child, "deploy", &[], 10).unwrap()), [b, a]);
         assert_eq!(ids(db.search(root, "deploy", &[], 10).unwrap()), [a]);
@@ -847,7 +849,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -875,8 +877,8 @@ mod tests {
         db.create_task(root, child, "true").unwrap();
         assert_eq!(db.tasks(Some(child)).unwrap().len(), 1);
         assert!(db.delete_task(task).unwrap() && !db.delete_task(task).unwrap());
-        db.post(From::Task(task), Some(child), "done", &[]).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[]).unwrap();
+        db.post(From::Task(task), Some(child), "done", &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
         db.finish_task_messages(child).unwrap();
         assert_eq!(db.undelivered(child).unwrap(), 2); // not seen yet
         db.deliver(child, true).unwrap();

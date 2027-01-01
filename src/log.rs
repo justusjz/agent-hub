@@ -56,7 +56,7 @@ fn readable(who: &str, block: &Value) -> (String, String) {
             };
             (title.into(), content)
         }
-        "redacted_thinking" => (String::new(), String::new()),
+        "redacted_thinking" | "image" => (String::new(), String::new()),
         other => (other.into(), block.to_string()),
     }
 }

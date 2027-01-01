@@ -325,13 +325,26 @@ def main():
     human(script([["view_image", {"path": "shot.png", "agent": "worker"}]], [FINISH]))
     wait("its parent can see it too", lambda: "3000x2000 pixels" in outputs("root"))
 
-    # Answers that are not posted. The scripted model always ends with the text "ok".
-    asked = human(script([FINISH]))
-    wait("the last text becomes the answer", lambda: any(m["body"] == "ok" and m["refs"] == [asked] for m in inbox()))
-    asked = human(script([post("parent", "posted answer"), FINISH]))
-    wait("unless there was one", lambda: told("posted answer") and outcomes("root")[0] == "done")
-    time.sleep(1)
-    check("so there is no second one", not any(asked in m["refs"] for m in inbox()))
+    # Images in messages
+    picture = sh("docker", "exec", box("worker"), "bash", "-c", "base64 -w0 shot.png")
+    sent = http(HUB + "/api/messages", {"body": script([["post_message", {"to": "worker", "body": script([["post_message", {"to": "parent", "body": "a picture from worker", "images": ["shot.png"]}], FINISH]), "images": ["~/shot2.png"]}]], [FINISH]), "images": [picture]})
+    check("an image that does not exist is refused", sent[0] == 200)
+    wait("with a reason", lambda: "shot2.png: cannot read the file" in outputs("root"))
+    name = next(m for m in inbox() if m["id"] == sent[1]["id"])["images"][0]
+    first_time = lambda: [r for r in http(API)[1]["requests"] if f"~/received/{name} of message #" in json.dumps(r["messages"]) and '"type": "image"' in json.dumps(r["messages"])]
+    check("root sees an image from the human", first_time())
+    human(script([["post_message", {"to": "worker", "body": script([["post_message", {"to": "parent", "body": "a picture from worker", "images": ["shot.png"]}], FINISH]), "images": ["~/received/" + name]}]],
+                 [["post_message", {"to": "parent", "body": "a picture for you", "images": ["received/" + name]}], FINISH]))
+    wait("agents send images to each other", lambda: any(m["images"] and "from worker" in m["body"] for m in details("root")["messages"]) and "received/" in sh("docker", "exec", box("worker"), "bash", "-c", "ls -d received/*", check=False))
+    wait("and to the human", lambda: told("a picture for you")["images"])
+    shown = urllib.request.urlopen(urllib.request.Request(f"{HUB}/api/images/{told('a picture for you')['images'][0]}", headers={"cookie": cookie}))
+    check("who can open them", shown.headers["content-type"] == "image/png" and shown.read() == base64.b64decode(picture))
+    check("but nothing else", http(HUB + "/api/images/..%2Fhub.db")[0] == 404 and http(HUB + "/api/messages", {"body": "x", "images": [base64.b64encode(b"hi").decode()]})[0] == 400)
+
+    # Only what an agent posts is sent. The scripted model always ends with the text "ok".
+    human(script([post("parent", "posted answer"), FINISH]))
+    wait("an answer arrives", lambda: told("posted answer") and outcomes("root")[0] == "done")
+    check("the last text of a run does not", not any(m["body"] == "ok" for m in inbox()))
 
     # The human answers and stops
     m = told("children are working")

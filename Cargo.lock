@@ -15,6 +15,7 @@ dependencies = [
  "anthropic",
  "anyhow",
  "axum",
+ "base64",
  "chrono",
  "futures-util",
  "image",

@@ -144,7 +144,11 @@ function message(m, names) {
       el('b', {}, to ? `${from} → ${to}` : from),
       ...m.refs.map(r => link('#m' + r, `↩ #${r}`)),
       names && open && el('span', { className: 'chip' }, 'open')),
-    mine ? div('text', m.body) : markdown(m.body),
+    m.body && (mine ? div('text', m.body) : markdown(m.body)),
+    m.images.length > 0 && div('images', ...m.images.map(name => {
+      const src = '/api/images/' + name
+      return el('a', { href: src, target: '_blank' }, el('img', { src, alt: 'Image in message #' + m.id }))
+    })),
     div('meta foot',
       link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, names ? time(m.created_at) : clock(m.created_at)),
       mine && !names && el('span', {}, open ? 'not finished yet' : '✓ finished'),
@@ -182,8 +186,10 @@ $('composer').onsubmit = e => {
   e.preventDefault()
   act(async () => {
     const body = $('body').value
-    if (!body.trim()) return
-    await api('/messages', { body, refs: [...replyTo] })
+    if (!body.trim() && !pictures.length) return
+    await api('/messages', { body, refs: [...replyTo], images: pictures.map(p => p.slice(p.indexOf(',') + 1)) })
+    pictures = []
+    showPictures()
     for (const id of replyTo) if (messages.has(id)) messages.get(id).handled_at = 1
     $('body').value = ''
     grow()
@@ -195,6 +201,47 @@ $('composer').onsubmit = e => {
 const grow = () => { const b = $('body'); b.style.height = 'auto'; b.style.height = b.scrollHeight + 2 + 'px' }
 $('body').oninput = grow
 $('body').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('composer').requestSubmit() }
+
+// Images to send, as data URLs.
+let pictures = []
+
+function showPictures() {
+  $('pictures').replaceChildren(...pictures.map((src, i) => div('picture', el('img', { src, alt: 'Image to send' }),
+    el('button', { type: 'button', ariaLabel: 'Remove image', onclick: () => { pictures.splice(i, 1); showPictures() } }, '✕'))))
+}
+
+async function addPictures(files) {
+  for (const file of files) {
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) toast('Only PNG, JPEG, GIF and WebP images can be sent', { bad: true })
+    else if (file.size > 10 << 20) toast(`${file.name} is larger than 10 MB`, { bad: true })
+    else if (pictures.length >= 5) toast('A message can have up to 5 images', { bad: true })
+    else pictures.push(await new Promise((done, failed) => {
+      const reader = new FileReader()
+      reader.onload = () => done(reader.result)
+      reader.onerror = () => failed(reader.error)
+      reader.readAsDataURL(file)
+    }))
+  }
+  showPictures()
+  $('body').focus()
+}
+
+const canAdd = () => !$('composer').hidden && !document.querySelector('dialog')
+$('picture').onclick = () => $('files').click()
+$('files').onchange = async e => { await addPictures([...e.target.files]); e.target.value = '' }
+document.addEventListener('paste', e => {
+  const files = [...e.clipboardData.files]
+  // Office programs add a picture of copied text, which is not what anybody wants to paste.
+  if (!canAdd() || !files.length || e.clipboardData.types.includes('text/plain')) return
+  e.preventDefault()
+  addPictures(files)
+})
+document.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() })
+document.addEventListener('drop', e => {
+  if (!e.dataTransfer.files.length) return
+  e.preventDefault() // or the browser would open the file
+  if (canAdd()) addPictures([...e.dataTransfer.files])
+})
 
 // --- agents ---
 

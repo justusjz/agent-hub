@@ -97,6 +97,14 @@ input, select, textarea { font: inherit; color: inherit; width: 100%; background
 #refs:not(:empty) { padding: 0 .4rem .4rem; }
 .hint { font-size: .8rem; color: var(--dim); margin-left: auto; }
 
+.images { display: flex; flex-wrap: wrap; gap: .5rem; }
+.images img { display: block; height: 11rem; max-width: 100%; object-fit: cover; border-radius: 9px; border: 1px solid var(--line); } /* a fixed height, so that nothing jumps while loading */
+#pictures { display: flex; flex-wrap: wrap; gap: .5rem; }
+#pictures:not(:empty) { padding: .2rem .4rem .4rem; }
+.picture { position: relative; }
+.picture img { display: block; height: 4.5rem; max-width: 9rem; object-fit: cover; border-radius: 9px; border: 1px solid var(--line); }
+.picture button { position: absolute; top: -.4rem; right: -.4rem; width: 1.5rem; height: 1.5rem; padding: 0; border-radius: 50%; font-size: .75rem; background: var(--text); color: var(--bg); }
+
 /* Text by agents */
 .text { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .rich { white-space: normal; display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; }

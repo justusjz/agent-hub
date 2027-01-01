@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{Agent, From, Inbox},
-    docker, models,
+    docker, images, models,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
@@ -85,12 +85,14 @@ pub fn definitions() -> Vec<BetaTool> {
         ("list_agents", "Show all your descendants with their state, open messages, spending and disk usage.", json!({}), vec![]),
         (
             "post_message",
-            "Post a message to your parent, a child, or any inbox whose URL you have. Wakes the recipient. A child that \
+            "Post a message to your parent, a child, or any inbox whose URL you have. This is the only way to tell anyone anything: \
+             other text you write is not seen by anybody. Wakes the recipient. A child that \
              was stopped is started again. Returns the message's number.",
             json!({
                 "to": {"type": "string", "description": "\"parent\", the name of a child, or the URL of an inbox."},
                 "body": {"type": "string"},
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
+                "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5. Not for inboxes."},
             }),
             vec!["to", "body"],
         ),
@@ -181,6 +183,8 @@ struct Post {
     body: String,
     #[serde(default)]
     refs: Vec<i64>,
+    #[serde(default)]
+    images: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -281,13 +285,20 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             let i: Post = parse(input)?;
             ensure!(!i.body.trim().is_empty(), "the message is empty");
             if i.to.starts_with("http://") || i.to.starts_with("https://") {
+                ensure!(i.images.is_empty(), "images can only be sent to your parent and your children");
                 return post_to_url(hub, me, &i).await;
             }
             let to = match i.to.as_str() {
                 "parent" => me.parent_id,
                 name => Some(db.child(me.id, name)?.id),
             };
-            let id = hub.post(From::Agent(me.id), to, &i.body, &i.refs)?;
+            ensure!(i.images.len() <= images::MAX_ATTACHED, "a message can have up to {} images", images::MAX_ATTACHED);
+            let mut files = vec![];
+            for path in &i.images {
+                files.push(docker::read_file(hub, me, path, images::MAX_UPLOAD).await.with_context(|| path.clone())?);
+            }
+            let images = images::store(hub, to, files).await?;
+            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images)?;
             Ok(format!("Posted as #{id}."))
         }
         "finish_messages" => {

@@ -1,10 +1,15 @@
 //! Lets agents see images: makes them small enough to be cheap.
 
-use crate::{Hub, db::Agent, docker, tools};
-use anthropic::types::beta::messages::{
-    BetaBase64ImageSourceMediaType, BetaImageBlockParam, BetaTextBlockParam, BetaToolResultBlockParamContentItem,
+use crate::{
+    Hub,
+    db::{Agent, Message, now},
+    docker, tools,
 };
-use anyhow::{Context, Result, ensure};
+use anthropic::types::beta::messages::{
+    BetaBase64ImageSourceMediaType, BetaContentBlockParam, BetaImageBlockParam, BetaTextBlockParam, BetaToolResultBlockParamContentItem,
+};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, Rgba, RgbaImage,
     codecs::jpeg::JpegEncoder,
@@ -18,6 +23,9 @@ use tokio::sync::Semaphore;
 const PATCH: f64 = 28.0;
 const MAX_TOKENS: f64 = 1568.0;
 const MAX_EDGE: f64 = 1568.0;
+/// For messages.
+pub const MAX_ATTACHED: usize = 5;
+pub const MAX_UPLOAD: u64 = 10 << 20;
 const MAX_FILE: u64 = 30 << 20;
 /// Larger ones become JPEGs, because every request contains all images of the run.
 const MAX_PNG: usize = 200_000;
@@ -41,12 +49,84 @@ pub async fn view(hub: &Hub, me: &Agent, input: serde_json::Value) -> Result<(Be
     let target = tools::descendant(hub, me, i.agent.as_deref())?;
     let _permit = ONE.acquire().await?;
     let bytes = docker::read_file(hub, &target, &i.path, MAX_FILE).await?;
-    let (data, format, text) = tokio::task::spawn_blocking(move || shrink(&bytes, i.region)).await??;
+    let (image, text) = block(bytes, i.region).await?;
+    Ok((image, format!("{}: {text}", i.path)))
+}
+
+async fn block(bytes: Vec<u8>, region: Option<[u32; 4]>) -> Result<(BetaImageBlockParam, String)> {
+    let (data, format, text) = tokio::task::spawn_blocking(move || shrink(&bytes, region)).await??;
     let format = match format {
         ImageFormat::Png => BetaBase64ImageSourceMediaType::Png,
         _ => BetaBase64ImageSourceMediaType::Jpeg,
     };
-    Ok((BetaImageBlockParam::from_bytes(data, format), format!("{}: {text}", i.path)))
+    Ok((BetaImageBlockParam::from_bytes(data, format), text))
+}
+
+/// Prepares images for a message: one copy for the web UI, and one in ~/received of the agent that
+/// gets the message. Returns their names.
+pub async fn store(hub: &Hub, to: Option<i64>, files: Vec<Vec<u8>>) -> Result<Vec<String>> {
+    ensure!(files.len() <= MAX_ATTACHED, "a message can have up to {MAX_ATTACHED} images");
+    let dir = hub.cfg.data_dir.join("uploads");
+    std::fs::create_dir_all(&dir)?;
+    let mut names = vec![];
+    for bytes in files {
+        ensure!(bytes.len() as u64 <= MAX_UPLOAD, "an image is larger than {} MB", MAX_UPLOAD >> 20);
+        let kind = match image::guess_format(&bytes) {
+            Ok(ImageFormat::Png) => "png",
+            Ok(ImageFormat::Jpeg) => "jpg",
+            Ok(ImageFormat::Gif) => "gif",
+            Ok(ImageFormat::WebP) => "webp",
+            _ => bail!("only PNG, JPEG, GIF and WebP images can be sent"),
+        };
+        let name = format!("{}-{:08x}.{kind}", now(), rand::random::<u32>());
+        let permit = ONE.acquire().await?;
+        let copy = bytes.clone();
+        tokio::task::spawn_blocking(move || shrink(&copy, None)).await??; // can it be shown?
+        drop(permit);
+        if let Some(id) = to {
+            docker::ensure(hub, &hub.db.agent(id)?).await?;
+            let script = "mkdir -p ~/received && base64 -d >~/received/$0";
+            docker::exec(hub, id, &["bash", "-c", script, &name], &BASE64_STANDARD.encode(&bytes)).await?;
+        }
+        tokio::fs::write(dir.join(&name), bytes).await?;
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// The copy for the web UI, with its content type.
+pub async fn stored(hub: &Hub, name: &str) -> Result<(&'static str, Vec<u8>)> {
+    let (stem, kind) = name.split_once('.').context("no such image")?;
+    ensure!(stem.chars().all(|c| c.is_ascii_hexdigit() || c == '-'), "no such image");
+    let kind = match kind {
+        "png" => "image/png",
+        "jpg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => bail!("no such image"),
+    };
+    Ok((kind, tokio::fs::read(hub.cfg.data_dir.join("uploads").join(name)).await.context("no such image")?))
+}
+
+/// The images of messages that the agent sees for the first time. Later, it only sees where the files are.
+/// `count` is the number of images in this run so far.
+pub async fn of_new(hub: &Hub, messages: &[Message], count: &mut usize) -> Result<Vec<BetaContentBlockParam>> {
+    let mut blocks = vec![];
+    for m in messages.iter().filter(|m| m.new) {
+        for name in &m.images {
+            if *count >= MAX_COUNT {
+                return Ok(blocks);
+            }
+            let _permit = ONE.acquire().await?;
+            if let Ok((_, bytes)) = stored(hub, name).await {
+                let (image, text) = block(bytes, None).await?;
+                blocks.push(BetaContentBlockParam::text(format!("~/received/{name} of message #{}: {text}", m.id)));
+                blocks.push(image.into());
+                *count += 1;
+            }
+        }
+    }
+    Ok(blocks)
 }
 
 /// The content of a tool result.

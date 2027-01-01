@@ -116,13 +116,18 @@ async fn main() -> Result<()> {
 impl Hub {
     /// The only way to wake an agent.
     fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
+        self.post_with(from, to, body, refs, &[])
+    }
+
+    /// With images that `images::store` prepared for this recipient.
+    fn post_with(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String]) -> Result<i64> {
         // Its parent (or the human) can start a stopped agent, an inbox cannot.
         let from_above = match (&from, to) {
             (From::Human, _) => true,
             (From::Agent(id), Some(to)) => self.db.agent(to)?.parent_id == Some(*id),
             _ => false,
         };
-        let id = self.db.post(from, to, body, refs)?;
+        let id = self.db.post(from, to, body, refs, images)?;
         match to {
             Some(to) => {
                 if from_above {
@@ -364,13 +369,18 @@ impl Hub {
     }
 
     async fn send(&self, m: &Message) -> Result<()> {
+        let images = match m.images.len() {
+            0 => "",
+            _ => "\n[with images, see the web UI]",
+        };
         let request = if let Some(url) = &self.cfg.parent_url {
-            self.http.post(url).body(with_numbers(m.id, &m.refs, &m.body))
+            self.http.post(url).body(with_numbers(m.id, &m.refs, &m.body) + images)
         } else if let Some(n) = &self.cfg.ntfy {
             let mut text: String = m.body.chars().take(1000).collect();
             if text.len() < m.body.len() {
                 text += " ...";
             }
+            text += images;
             let from = m.via.as_deref().unwrap_or("root");
             self.http.post(&n.url).basic_auth(&n.user, Some(&n.password)).json(&serde_json::json!({
                 "topic": n.topic,
@@ -416,7 +426,10 @@ impl Hub {
         if body.len() < m.body.len() {
             body += "\n[cut off]";
         }
-        let body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
+        let mut body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
+        for name in &m.images {
+            body += &if m.to_id == Some(me.id) { format!("\n[image: ~/received/{name}]") } else { "\n[with an image]".into() };
+        }
         Ok(format!(
             "<message id=\"#{}\" from=\"{from}\"{to}{refs} at=\"{}\">\n{body}\n</message>",
             m.id,
