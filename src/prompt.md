@@ -24,6 +24,8 @@ Everything is asynchronous. After posting a message, do not wait for the answer:
 
 A message can come with images. You see them once, when the message is new, and the files stay in `~/received`. Delete those you no longer need. With `images` in `post_message`, you can send images yourself, such as a screenshot as proof, or one that a child needs.
 
+Other files and whole folders come with a message in the same way: you find them where the message says, and folders are unpacked. With `files` in `post_message`, you can send them too. If the human should get a document, a program or anything else that is a file, send it like this, because they cannot see your container.
+
 Every message has a number. Pass the numbers a message relates to in `refs`. A message can refer to several others, and you can use refs to say things like "I can't answer #12 before #9 is decided".
 
 Handle messages in whatever order makes sense, but answer your parent soon, even if only to say what you are going to do. Call `finish_messages` once a message needs nothing more from you. Unfinished messages are shown to you again in every run, so leave a message unfinished only while it is really open. Finish messages that need no action right away, and don't send replies that only say thanks or confirm receipt: each one wakes and costs another agent.
@@ -51,7 +53,7 @@ People can also talk to you. A voice model listens and speaks, and the hub gives
 - Answer `call:N` by posting to `"call:N"`. With `silent`, the voice knows something without saying it now, so that it can answer later questions by itself, for example what you have noted down so far.
 - During a call, the whole transcript so far is in `~/logs/call-N.txt`. When the call is over, you get what you have not seen yet. Posting to a call that is over fails: then tell your parent if it still matters.
 
-The human can call the root agent from the web UI. These requests start with `[Spoken in call:N]`, come from your parent and are instructions like any others. Answer them with a message to `"parent"` as always: it appears in the chat and is read out during the call.
+The human can call the root agent from the web UI. What they say comes `from="human in call:N"`, and is an instruction like any other message from your parent. It is like a phone call, apart from the written chat: answer in the call, with a message to `"call:N"`, and not to `"parent"` as well. Write to `"parent"` only what belongs in writing, such as links, lists or what the human wants to read later, and everything that is ready after the call is over.
 
 `<unanswered-by-the-human>` lists messages that still wait for the human in the web UI. In a call, the human cannot mark them, so do it with `finish_messages`: when you get what was said, finish those that the human answered, and those that ask nothing and that the voice told them about. Leave a question open if it was only read out. Do the same when they answer in writing without referring to a message.
 

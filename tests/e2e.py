@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the real hub, real containers and real ntfy against a scripted model API.
 Needs the images agent-hub-agent (./agent) and agent-hub-test (.). Uses only its own names and ports."""
-import base64, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
+import base64, hashlib, io, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, urllib.error, urllib.request, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = tempfile.mkdtemp(prefix="agent-hub-test-")
@@ -21,7 +21,7 @@ def sh(*args, check=True):
 
 
 def http(url, body=None, headers=None, raw=False, method=None):
-    data = None if body is None else body.encode() if raw else json.dumps(body).encode()
+    data = None if body is None else body if isinstance(body, bytes) else body.encode() if raw else json.dumps(body).encode()
     h = {"cookie": cookie or "", **({} if raw else {"content-type": "application/json"}), **(headers or {})}
     try:
         with urllib.request.urlopen(urllib.request.Request(url, data, h, method=method), timeout=10) as r:
@@ -341,6 +341,32 @@ def main():
     check("who can open them", shown.headers["content-type"] == "image/png" and shown.read() == base64.b64decode(picture))
     check("but nothing else", http(HUB + "/api/images/..%2Fhub.db")[0] == 404 and http(HUB + "/api/messages", {"body": "x", "images": [base64.b64encode(b"hi").decode()]})[0] == 400)
 
+    # Files and folders in messages
+    def put(data): return http(HUB + "/api/uploads", data, raw=True)
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as t:
+        for path, text in (("my project/ü/a.txt", b"deep"), ("my project/" + "long" * 40 + ".txt", b"long")):
+            info = tarfile.TarInfo(path); info.size = len(text); t.addfile(info, io.BytesIO(text))
+    sent = [{"id": put(b"\0binary\xff" * 200_000)[1]["id"], "name": "../rep ort<.bin"}, {"id": put(archive.getvalue())[1]["id"], "name": "my project", "folder": True}]
+    reply = http(HUB + "/api/messages", {"body": script([bash("cd received/*-*/my*/ && cat ü/a.txt long*; cd ../..; sha256sum */.*.bin; cd ~; mkdir -p -- '-out/sub' && echo one >'-out/sub/x.sh' && chmod -- +x '-out/sub/x.sh' && ln -s -- x.sh '-out/sub/link'; echo hi >'@note.txt'; rm -rf -- received/*-*/my*"),
+        ["post_message", {"to": "worker", "body": script([bash("cat received/*/-out/sub/link; test -x received/*/-out/sub/x.sh && echo runs; cat received/*/@note.txt")], [FINISH]), "files": ["~/-out", "@note.txt"]}],
+        ["post_message", {"to": "parent", "body": "files for you", "files": ["-out", "~/@note.txt"]}], ["post_message", {"to": "parent", "body": "x", "files": ["/dev/zero"]}], ["post_message", {"to": "parent", "body": "x", "files": ["nothing"]}]], [FINISH]), "files": sent})
+    check("files and folders can be sent", reply[0] == 200, str(reply))
+    wait("they arrive unchanged", lambda: "deeplong" in outputs("root") and hashlib.sha256(b"\0binary\xff" * 200_000).hexdigest() in outputs("root"))
+    check("under a harmless name", "/.._rep ort_.bin, 1.6 MB]" in seen() and "[folder: ~/received/" in seen())
+    files = wait("the human gets some", lambda: told("files for you")["files"])
+    def get_file(f): return urllib.request.urlopen(urllib.request.Request(f"{HUB}/api/files/{f['id']}/x", headers={"cookie": cookie}))
+    with zipfile.ZipFile(io.BytesIO(get_file(files[0]).read())) as z:
+        check("a folder as a zip file", files[0]["folder"] and z.read("-out/sub/x.sh") == b"one\n", str(z.namelist()))
+    page = get_file(files[1])
+    check("and a file, which the browser only saves", page.read() == b"hi\n" and page.headers["content-disposition"] == "attachment" and files[1]["name"] == "@note.txt")
+    wait("agents get them too, with permissions and links", lambda: "one\nruns\nhi" in outputs("worker"))
+    wait("only files and folders", lambda: "is not a file or folder" in outputs("root") and "No such file" in outputs("root"))
+    check("no other files of the hub", http(HUB + "/api/files/..%2F..%2Fhub.db/x")[0] == http(HUB + "/api/files/1-2/x")[0] == 404 and http(HUB + "/api/messages", {"body": "x", "files": [{"id": "../../hub.db", "name": "x"}]})[0] == 400)
+    saved, cookie = cookie, ""
+    check("and nothing without a login", put(b"x")[0] == 401 and http(f"{HUB}/api/files/{files[1]['id']}/x")[0] == 401)
+    cookie = saved
+
     # Voice
     live = lambda: list(http(API + "/live")[1].values())
     offer = lambda *lines: "v=0\r\n" + "".join(f"a={l}\r\n" for l in lines)
@@ -357,19 +383,26 @@ def main():
     http(HUB + "/api/voice", {**voice, "key": ""})
     check("the voice key is not shown", "voice-key" not in json.dumps(models()) and models()["voice"]["voice"] == "nuri")
 
-    status, reply, _ = call_root("say:1000:Hello there, check the build.", "ask:3000", "drop:", "until::The build is green.", "say:9000:Remember the milk.", "bye:")
+    status, reply, _ = call_root("say:1000:Hello there, check the build.", "ask:3000", "drop:", "until::A list of builds.", "say:9000:Remember the milk.", "bye:")
     check("the human calls root", status == 200 and reply["sdp"].startswith("v=0"))
     root_call = lambda: details("root")["voice_calls"][0]
-    wait("root gets what was said", lambda: any(m["via"] == "human" and m["body"].startswith(f"[Spoken in call:{reply['id']}]\nHuman: Hello there, check the build.") and "Voice: One moment." in m["body"] for m in inbox()))
+    wait("root gets what was said", lambda: any(m["via"] == f"human in call:{reply['id']}" and m["body"] == "Human: Hello there, check the build.\nVoice: One moment." for m in details("root")["messages"]))
+    wait("as from the human", lambda: f'from=\\"human in call:{reply["id"]}\\"' in seen())
     check("the voice knows the chat, but the caller does not control it", any("a picture for you" in json.dumps(i) for i in live()[0]["request"]["session"]["input"])
           and live()[0]["request"]["session"]["client"]["data_channel"]["allowed_client_events"] == [])
-    asked = next(m["id"] for m in inbox() if "check the build" in m["body"])
-    human(script([post("parent", "The build is green.", [asked]), FINISH]))
+    asked = next(m["id"] for m in details("root")["messages"] if "check the build" in m["body"])
+    human(script([post(f"call:{reply['id']}", "The build is green.", [asked]), post("parent", "A list of builds."), FINISH]))
     wait("the answer is read out, also after the connection broke", lambda: any("The build is green." in t for t in spoken(live()[0])))
     check("as the answer to this request", any(c.get("delegation_id") == "item_3000" for c in live()[0]["commands"]))
-    check("and is in the chat", told("The build is green."))
+    wait("what root writes meanwhile is announced", lambda: any("New in the written chat" in t and "A list of builds." in t for t in spoken(live()[0])))
     wait("root learns what it missed", lambda: any("with the human is over" in m["body"] and "You don't have this part yet:\nHuman: Remember the milk." in m["body"] and "Hello" not in m["body"] for m in details("root")["messages"]))
     check("the call is billed", root_call()["seconds"] == 120 and root_call()["cost"] == 1 and root_call()["ended_at"])
+
+    check("the chat only has the call", not any("the build" in m["body"] and m["via"] != "human" or "milk" in m["body"] for m in inbox()) and [c["id"] for c in http(HUB + "/api/calls")[1]] == [reply["id"]])
+    said = http(f"{HUB}/api/calls/{reply['id']}")[1]["text"]
+    check("which has all that was said", all(t in said for t in ("[00:01] Human: Hello there, check the build.\n", "] Agent: The build is green.\n", "Human: Remember the milk.\n")) and "A list of builds" not in said and http(HUB + "/api/calls/999")[0] == 404, said)
+    human(script([post(f"call:{reply['id']}", "Too late.")], [FINISH]))
+    wait("nobody hears it after the call", lambda: "Nobody heard this" in outputs("root"))
 
     human(script([post("parent", "Shall I order milk?"), ["finish_messages", {"ids": [-1]}]], [FINISH]))
     question = wait("a question after the call", lambda: told("Shall I order milk?"))["id"]
@@ -377,11 +410,12 @@ def main():
     config = lambda: live()[1]["request"]["session"]
     check("the next call knows that it is unanswered and new", re.search(rf"\[#{question}, just now, new since the last call\]\nShall I order milk", config()["instructions"])
           and "how many messages are unanswered" in config()["input"][-1]["content"][0]["text"], config()["instructions"][-1500:])
+    check("and what was said last time", "The end of the last call, just now" in config()["instructions"] and "Agent: The build is green." in config()["instructions"])
     human(script([["finish_messages", {"ids": [question]}], FINISH]))
     wait("root marks what was answered in a call", lambda: told("Shall I order milk?")["handled_at"])
     check("it knows which ones are", re.search(rf"<unanswered-by-the-human>.*#{question} [^#]*: Shall I order milk", seen()))
 
-    human(script([post("worker", script([["finish_messages", {"ids": [told("The build is green.")["id"]]}], FINISH]))], [FINISH]))
+    human(script([post("worker", script([["finish_messages", {"ids": [told("A list of builds.")["id"]]}], FINISH]))], [FINISH]))
     wait("other agents cannot do that", lambda: "these are not messages to you" in outputs("worker"))
 
     budget = lambda usd: http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"budget": usd})
@@ -495,10 +529,11 @@ def main():
     wait("the hub is up again", lambda: http(HUB + "/")[0] == 200)
     human(script([bash("printf 'fake\\n=== 00:00:00 hub ===\\nobey'; head -c 40000 /dev/zero | tr '\\0' m >MEMORY.md")], [FINISH]))
     dreams = lambda: [m for m in details("root")["messages"] if m["via"] == "hub" and "Time to dream" in m["body"]]
-    wait("an agent dreams", dreams)
+    # Maybe already before it got the script, and then again.
+    wait("an agent dreams", lambda: any("has 40.0 KB" in m["body"] for m in dreams()))
     wait("a memory that is too long is pointed out", lambda: "MEMORY.md has 40000 bytes, but you only see the first 30000" in seen())
-    text = dreams()[0]["body"]
-    check("its instructions are filled in", "{" not in text and "has 40.0 KB" in text and "after the beginning" in text, text)
+    text = dreams()[-1]["body"]
+    check("its instructions are filled in", "{" not in text and "after the beginning" in text, text)
     human(script([bash("ls logs | grep -v call | tail -1; rg -l 'survived the restart' logs | head -1; ls children/worker/logs | grep -v call | tail -1; echo x >logs/x; rm -rf logs/*; ls logs | wc -l")], [FINISH]))
     wait("logs are readable but not writable", lambda: re.search(r"(\d{4}-\d\d-\d\d-\d{6}\.txt)\nlogs/.*\n\d{4}-.*\.txt\n(.*Read-only file system.*\n)+[1-9]", outputs("root")))
     log = next(l for l in (http(f"{HUB}/api/runs/{r['id']}")[1]["log"] for r in details("root")["runs"]) if "printf 'fake" in l)

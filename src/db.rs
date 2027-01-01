@@ -1,6 +1,7 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
 use crate::{
+    files::Shared,
     models::{Model, Price, Provider},
     voice::{Line, Settings},
 };
@@ -39,6 +40,7 @@ pub struct Message {
     pub refs: Vec<i64>,
     /// File names, see images.rs.
     pub images: Vec<String>,
+    pub files: Vec<Shared>,
     /// The recipient has not seen it before.
     #[serde(skip)]
     pub new: bool,
@@ -57,6 +59,8 @@ pub enum From {
     Inbox { name: String, sender: Option<i64> },
     /// A voice call.
     Call(i64),
+    /// The same, but it is the human who speaks.
+    HumanCall(i64),
 }
 
 /// A command that is still running.
@@ -102,7 +106,7 @@ pub fn today() -> i64 {
 }
 
 const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id, memory_limit";
-const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url, images, delivered_at IS NULL";
+const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url, images, delivered_at IS NULL, files";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT ?1 UNION ALL SELECT a.id FROM agents a JOIN tree ON a.parent_id = tree.id)";
@@ -136,6 +140,7 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         to_url: r.get(8)?,
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         new: r.get(10)?,
+        files: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
     })
 }
 
@@ -216,8 +221,18 @@ fn migrate(db: &Connection) -> Result<()> {
     if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "images")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")?;
     }
+    if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "files")? {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN files TEXT NOT NULL DEFAULT '[]'")?;
+    }
     if db.table_exists(None, "voice_lines")? && !db.column_exists(None, "voice_lines", "voice")? {
         db.execute_batch("ALTER TABLE voice_lines ADD COLUMN voice TEXT NOT NULL DEFAULT ''")?;
+    }
+    // What the human says in calls used to be part of the chat.
+    if db.table_exists(None, "voice_calls")? {
+        db.execute_batch(
+            "UPDATE messages SET via = 'human in call:' || substr(body, 17, instr(body, ']') - 17), body = substr(body, instr(body, ']') + 2)
+             WHERE via = 'human' AND body LIKE '[Spoken in call:%]' || char(10) || '%'",
+        )?;
     }
     Ok(())
 }
@@ -536,19 +551,20 @@ impl Db {
 
     // --- messages ---
 
-    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String]) -> Result<i64> {
+    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String], files: &[Shared]) -> Result<i64> {
         let (from_id, via) = match from {
             From::Agent(id) => (Some(id), None),
             From::Human => (None, Some("human".to_string())),
             From::Hub => (None, Some("hub".to_string())),
             From::Task(id) => (None, Some(format!("task:{id}"))),
             From::Call(id) => (None, Some(format!("call:{id}"))),
+            From::HumanCall(id) => (None, Some(format!("human in call:{id}"))),
             From::Inbox { name, sender } => (sender, Some(format!("inbox:{name}"))),
         };
         let db = self.0.lock().unwrap();
         db.execute(
-            "INSERT INTO messages (from_id, via, to_id, body, refs, images, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![from_id, via, to, body, serde_json::to_string(refs)?, serde_json::to_string(images)?, now()],
+            "INSERT INTO messages (from_id, via, to_id, body, refs, images, created_at, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![from_id, via, to, body, serde_json::to_string(refs)?, serde_json::to_string(images)?, now(), serde_json::to_string(files)?],
         )?;
         Ok(db.last_insert_rowid())
     }
@@ -735,9 +751,9 @@ impl Db {
         self.query(&format!("SELECT {CALL} FROM voice_calls WHERE agent_id = ?1 ORDER BY id DESC LIMIT 20"), [agent], call)
     }
 
-    /// When the human's last call ended.
-    pub fn last_human_call(&self) -> Result<Option<i64>> {
-        Ok(self.query("SELECT max(ended_at) FROM voice_calls WHERE line IS NULL", [], |r| r.get(0))?[0])
+    /// Newest first, with those in progress.
+    pub fn human_calls(&self) -> Result<Vec<VoiceCall>> {
+        self.query(&format!("SELECT {CALL} FROM voice_calls WHERE line IS NULL ORDER BY id DESC LIMIT 500"), [], call)
     }
 
     /// Calls in progress, of all agents.
@@ -893,8 +909,8 @@ mod tests {
     fn new_messages_wake_and_open_ones_do_not() {
         let (db, root, child, _) = db();
         assert!(runnable(&db).is_empty());
-        let m = db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
-        db.post(From::Human, Some(root), "hi", &[], &[]).unwrap();
+        let m = db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[], &[]).unwrap();
         assert_eq!(runnable(&db), [root, child]);
 
         assert_eq!(db.deliver(child, false).unwrap().len(), 1);
@@ -911,7 +927,7 @@ mod tests {
     fn a_long_queue_is_delivered_in_parts() {
         let (db, root, ..) = db();
         for i in 0..70 {
-            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[], &[]).unwrap();
+            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[], &[], &[]).unwrap();
         }
         assert_eq!(db.deliver(root, false).unwrap().len(), 50);
         assert_eq!(db.deliver(root, true).unwrap().len(), 20);
@@ -921,7 +937,7 @@ mod tests {
     #[test]
     fn retry_and_stop() {
         let (db, _, child, _) = db();
-        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[], &[]).unwrap();
+        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[], &[], &[]).unwrap();
         db.retry(child, now() + 100, 1).unwrap();
         assert!(runnable(&db).is_empty()); // waits even though there is a new message
         db.stop(child).unwrap();
@@ -955,7 +971,7 @@ mod tests {
     fn destroying_frees_the_name() {
         let (db, root, child, grandchild) = db();
         db.create_inbox(&inbox(grandchild)).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
         db.destroy(child).unwrap();
         assert!(db.child(root, "child").is_err());
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
@@ -971,8 +987,8 @@ mod tests {
     #[test]
     fn search_is_limited_to_own_messages() {
         let (db, root, child, grandchild) = db();
-        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[], &[]).unwrap();
-        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a], &[]).unwrap();
+        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[], &[], &[]).unwrap();
+        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a], &[], &[]).unwrap();
         let ids = |v: Vec<Message>| v.iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(db.search(child, "deploy", &[], 10).unwrap()), [b, a]);
         assert_eq!(ids(db.search(root, "deploy", &[], 10).unwrap()), [a]);
@@ -983,16 +999,16 @@ mod tests {
     #[test]
     fn unanswered_messages() {
         let (db, root, child, _) = db();
-        let first = db.post(From::Agent(root), None, "a question", &[], &[]).unwrap();
-        let second = db.post(From::Hub, None, "a problem", &[], &[]).unwrap();
-        db.post(From::Human, Some(root), "hi", &[], &[]).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
+        let first = db.post(From::Agent(root), None, "a question", &[], &[], &[]).unwrap();
+        let second = db.post(From::Hub, None, "a problem", &[], &[], &[]).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
         db.post_outside(root, "call:1", "hi", &[]).unwrap();
         let ids = || db.unanswered().unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(), [first, second]);
         assert!(db.finish(None, first).unwrap());
         assert_eq!(ids(), [second]);
-        assert!(db.last_human_call().unwrap().is_none());
+        assert!(db.human_calls().unwrap().is_empty());
     }
 
     #[test]
@@ -1022,7 +1038,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -1031,7 +1047,8 @@ mod tests {
             "INSERT INTO agents (id, name, brief, budget, disk_limit, created_at) VALUES (1, 'root', '', 1, 1, 0);
              INSERT INTO webhooks (token, agent_id, name) VALUES ('t', 1, 'ci');
              INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting) VALUES ('v', 1, 'phone', '', '', '');
-             INSERT INTO messages (via, to_id, body, created_at) VALUES ('webhook:ci', 1, 'hi', 0);",
+             INSERT INTO messages (via, to_id, body, created_at) VALUES ('webhook:ci', 1, 'hi', 0);
+             INSERT INTO messages (via, to_id, body, created_at) VALUES ('human', 1, '[Spoken in call:12]' || char(10) || 'Human: [hm]', 0);",
         )
         .unwrap();
         drop(db);
@@ -1040,7 +1057,10 @@ mod tests {
             assert_eq!(db.since_dream(1).unwrap(), (0, 0));
             assert_eq!(db.inbox("t").unwrap().unwrap().name, "ci");
             assert_eq!(db.line("v").unwrap().unwrap().voice, "");
-            assert_eq!(db.search(1, "", &[], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
+            assert_eq!(db.search(1, "", &[1], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
+            let spoken = &db.search(1, "", &[2], 1).unwrap()[0];
+            assert_eq!((spoken.via.as_deref(), spoken.body.as_str()), (Some("human in call:12"), "Human: [hm]"));
+            assert!(db.human_messages(i64::MAX, 10, false).unwrap().is_empty());
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -1052,8 +1072,8 @@ mod tests {
         db.create_task(root, child, "true").unwrap();
         assert_eq!(db.tasks(Some(child)).unwrap().len(), 1);
         assert!(db.delete_task(task).unwrap() && !db.delete_task(task).unwrap());
-        db.post(From::Task(task), Some(child), "done", &[], &[]).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[]).unwrap();
+        db.post(From::Task(task), Some(child), "done", &[], &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
         db.finish_task_messages(child).unwrap();
         assert_eq!(db.undelivered(child).unwrap(), 2); // not seen yet
         db.deliver(child, true).unwrap();

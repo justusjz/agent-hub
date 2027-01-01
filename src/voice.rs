@@ -89,12 +89,16 @@ pub struct Call {
     agent_id: i64,
     /// It is the human, from the web UI.
     human: bool,
+    /// Nobody hears any more what is said now.
+    closing: bool,
     orders: UnboundedSender<Order>,
 }
 
 enum Order {
     /// `silent`: the voice should know it, but not say it.
     Say { text: String, refs: Vec<i64>, silent: bool },
+    /// There is a new message in the chat. It is not part of the call, so the transcript does not have it.
+    Announce(String),
     HangUp,
 }
 
@@ -155,7 +159,7 @@ pub async fn start(hub: &Arc<Hub>, line: Option<Line>, offer: &str) -> Result<(i
         let mut calls = hub.calls.lock().unwrap();
         let free = calls.len() < MAX_CALLS;
         if free {
-            calls.insert(id, Call { agent_id: agent.id, human: line.is_none(), orders: sender });
+            calls.insert(id, Call { agent_id: agent.id, human: line.is_none(), closing: false, orders: sender });
         }
         free
     };
@@ -229,7 +233,16 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
         None => {
             instructions += "\nYou speak with the human who owns this system, a tree of agents. The agent behind you is \"root\", \
                              which is in charge of all others. The human also exchanges written messages with root, and the \
-                             conversation so far is the end of that chat.\n";
+                             conversation so far is the end of that chat. What is said in calls does not appear there.\n";
+            if let Some(c) = hub.db.human_calls()?.into_iter().find(|c| c.ended_at.is_some()) {
+                let all = secrets::hide(hub, agent, transcript(hub, &c)?)?;
+                let skipped = all.chars().count().saturating_sub(4000);
+                let end: String = all.chars().skip(skipped).collect();
+                if !end.is_empty() {
+                    let when = ago(now() - c.ended_at.unwrap_or_default());
+                    instructions += &format!("\nThe end of the last call, {when}. Only use it if the human comes back to it.\n\n{end}\n");
+                }
+            }
             let overview: String = tools::overview(hub, agent)?.chars().take(12_000).collect();
             if !overview.is_empty() {
                 let now = crate::time(now());
@@ -276,7 +289,7 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
 /// Tells the voice what the human has not reacted to yet.
 fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
     const SHOWN: usize = 20;
-    let (open, last_call) = (hub.db.unanswered()?, hub.db.last_human_call()?);
+    let (open, last_call) = (hub.db.unanswered()?, hub.db.human_calls()?.iter().find_map(|c| c.ended_at));
     if open.is_empty() {
         return Ok(String::new());
     }
@@ -296,8 +309,8 @@ fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
         if m.body.chars().count() > 600 {
             text += " [cut off, root knows the rest]";
         }
-        if !m.images.is_empty() {
-            text += " [with images]";
+        if !m.images.is_empty() || !m.files.is_empty() {
+            text += " [with files, in the chat]";
         }
         s += &format!("\n[#{}, {}{new}]\n{text}\n", m.id, ago(now() - m.created_at));
     }
@@ -386,7 +399,9 @@ impl Conversation {
                 }
                 Some(order) = orders.recv() => match order {
                     Order::HangUp => self.hang_up(socket).await?,
+                    Order::Announce(text) => self.say(socket, &text, None, false).await?,
                     Order::Say { text, refs, silent } => {
+                        self.transcript.note(self.started.elapsed().as_millis() as i64, &text, silent);
                         let delegation = refs.iter().rev().find_map(|r| self.delegations.get(r)).cloned();
                         self.say(socket, &text, delegation, silent).await?;
                     }
@@ -487,7 +502,7 @@ impl Conversation {
     fn tell(&self, what: &str, said: &str) -> Result<i64> {
         let id = self.id;
         match &self.line {
-            None => self.hub.post(From::Human, Some(self.agent), &format!("[Spoken in call:{id}]\n{said}"), &[]),
+            None => self.hub.post(From::HumanCall(id), Some(self.agent), said, &[]),
             Some(l) => {
                 ensure!(self.hub.db.agent(self.agent)?.state == "active", "it is stopped");
                 ensure!(self.hub.db.undelivered(self.agent)? < crate::MAX_UNREAD, "it has too many unread messages");
@@ -517,6 +532,9 @@ impl Conversation {
     async fn hang_up(&mut self, socket: &mut Socket) -> Result<()> {
         if self.closing.is_none() {
             self.closing = Some(Instant::now() + Duration::from_secs(15));
+            if let Some(c) = self.hub.calls.lock().unwrap().get_mut(&self.id) {
+                c.closing = true;
+            }
             self.command(socket, "session.close", json!({})).await?;
         }
         Ok(())
@@ -552,15 +570,18 @@ impl Conversation {
         hub.db.end_voice_call(self.id)?;
         self.write()?;
         let who = self.caller();
-        let silent = self.transcript.0.is_empty();
+        let silent = self.transcript.0.iter().all(|t| matches!(t.who, Who::Agent { .. }));
         let rest = self.transcript.take_new(who);
         // After talking to the human, root only needs to know if it missed something, which can also be that the
         // human heard a message that was still unanswered.
         let missed = rest.as_ref().is_some_and(|r| r.by_caller) || rest.is_some() && !hub.db.unanswered()?.is_empty();
         let tell = if self.line.is_some() { !silent } else { missed };
-        if tell && hub.db.agent(self.agent)?.state != "destroyed" {
+        let state = hub.db.agent(self.agent)?.state;
+        if tell && state != "destroyed" {
+            // Hanging up does not start root again if the human stopped it.
+            let from = if self.line.is_none() && state == "active" { From::HumanCall(self.id) } else { From::Call(self.id) };
             let rest = rest.map_or("You already have everything that was said.".into(), |r| format!("You don't have this part yet:\n{}", r.text));
-            hub.post(From::Call(self.id), Some(self.agent), &over(self.id, self.line.as_ref().map(|l| l.name.as_str()), reason, &rest), &[])?;
+            hub.post(from, Some(self.agent), &over(self.id, self.line.as_ref().map(|l| l.name.as_str()), reason, &rest), &[])?;
         }
         Ok(())
     }
@@ -580,18 +601,27 @@ fn file(hub: &Hub, agent: i64, call: i64) -> Result<PathBuf> {
     Ok(docker::dir(hub, agent)?.join("logs").join(file_name(call)))
 }
 
-/// Reads a message to the human out, if the human is in a call.
-pub fn read_out(hub: &Hub, from: &From, body: &str, refs: &[i64], images: usize) {
-    for call in hub.calls.lock().unwrap().values().filter(|c| c.human) {
-        let mut text = if matches!(from, From::Hub) { "From the hub itself: ".to_string() } else { String::new() };
+/// What was said in a call, also by the agent to the voice. Empty if nothing was.
+pub fn transcript(hub: &Hub, call: &VoiceCall) -> Result<String> {
+    match std::fs::read_to_string(file(hub, call.agent_id, call.id)?) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        text => Ok(text?),
+    }
+}
+
+/// Tells the human about a new message in the chat, if they are in a call.
+pub fn announce(hub: &Hub, from: &From, body: &str, files: usize) {
+    for call in hub.calls.lock().unwrap().values().filter(|c| c.human && !c.closing) {
+        let from = if matches!(from, From::Hub) { "the hub itself" } else { "the agent" };
+        let mut text = format!("(New in the written chat, from {from}. Say briefly what it is about, unless you just did.) ");
         text += head(body, MAX_SPOKEN);
         if text.len() < body.len() {
             text += "\n(This is only the beginning. The rest is in the chat.)";
         }
-        if images > 0 {
-            text += "\n(There are also images, in the chat.)";
+        if files > 0 {
+            text += "\n(There are also files, in the chat.)";
         }
-        call.orders.send(Order::Say { text, refs: refs.into(), silent: false }).ok();
+        call.orders.send(Order::Announce(text)).ok();
     }
 }
 
@@ -599,13 +629,19 @@ pub fn read_out(hub: &Hub, from: &From, body: &str, refs: &[i64], images: usize)
 pub fn answer(hub: &Hub, agent: i64, call: i64, text: &str, refs: &[i64], silent: bool) -> Result<()> {
     ensure!(text.len() <= MAX_SPOKEN, "this is too long to say. Keep it below {MAX_SPOKEN} bytes, better much shorter");
     let calls = hub.calls.lock().unwrap();
-    let found = calls.get(&call).filter(|c| c.agent_id == agent).with_context(|| format!("call:{call} is over, or not yours"))?;
+    let found = calls
+        .get(&call)
+        .filter(|c| c.agent_id == agent && !c.closing)
+        .with_context(|| format!("call:{call} is over, or not yours. Nobody heard this, so write to your parent if it still matters"))?;
     found.orders.send(Order::Say { text: text.into(), refs: refs.into(), silent }).map_err(|_| anyhow!("call:{call} is over"))
 }
 
 /// Returns false if there is no such call.
 pub fn hang_up(hub: &Hub, call: i64) -> bool {
-    hub.calls.lock().unwrap().get(&call).is_some_and(|c| c.orders.send(Order::HangUp).is_ok())
+    hub.calls.lock().unwrap().get_mut(&call).is_some_and(|c| {
+        c.closing = true;
+        c.orders.send(Order::HangUp).is_ok()
+    })
 }
 
 /// Ends a session that nobody follows. Returns its billed seconds.
@@ -688,8 +724,16 @@ fn parts(mut text: &str) -> Vec<&str> {
 #[derive(Default)]
 struct Transcript(Vec<Turn>);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Who {
+    Caller,
+    Voice,
+    /// To the voice, which says it in its own words or keeps it to itself.
+    Agent { silent: bool },
+}
+
 struct Turn {
-    caller: bool,
+    who: Who,
     /// Milliseconds since the start of the session.
     start: i64,
     end: i64,
@@ -706,29 +750,47 @@ struct Said {
 impl Transcript {
     /// Both can speak at the same time, so what somebody says continues their own last turn.
     fn add(&mut self, caller: bool, start: i64, end: i64, text: &str) {
-        match self.0.iter_mut().rev().find(|t| t.caller == caller) {
+        let who = if caller { Who::Caller } else { Who::Voice };
+        match self.0.iter_mut().rev().find(|t| t.who == who) {
             Some(t) if start - t.end < PAUSE => {
                 t.text += text;
                 t.end = t.end.max(end);
             }
             _ => {
-                let place = self.0.partition_point(|t| t.start <= start);
-                self.0.insert(place, Turn { caller, start, end, text: text.into(), given: 0 });
+                self.insert(Turn { who, start, end, text: text.into(), given: 0 });
             }
         }
+    }
+
+    fn insert(&mut self, turn: Turn) {
+        let place = self.0.partition_point(|t| t.start <= turn.start);
+        self.0.insert(place, turn);
+    }
+
+    /// Adds what the agent told the voice, which the agent knows already.
+    fn note(&mut self, at: i64, text: &str, silent: bool) {
+        // On one line, or it could look like something that somebody else said.
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        self.insert(Turn { who: Who::Agent { silent }, start: at, end: at, given: text.len(), text });
     }
 
     fn all(&self, caller: &str) -> String {
         let line = |t: &Turn| {
             let s = t.start / 1000;
-            format!("[{:02}:{:02}] {}: {}\n", s / 60, s % 60, if t.caller { caller } else { "Voice" }, t.text.trim())
+            let who = match t.who {
+                Who::Caller => caller,
+                Who::Voice => "Voice",
+                Who::Agent { silent: false } => "Agent",
+                Who::Agent { silent: true } => "Agent, silently",
+            };
+            format!("[{:02}:{:02}] {who}: {}\n", s / 60, s % 60, t.text.trim())
         };
         self.0.iter().map(line).collect()
     }
 
     /// Whether the caller said something since the last time.
     fn caller_is_new(&self) -> bool {
-        self.0.iter().any(|t| t.caller && !t.text[t.given..].trim().is_empty())
+        self.0.iter().any(|t| t.who == Who::Caller && !t.text[t.given..].trim().is_empty())
     }
 
     /// What was said since the last time.
@@ -737,9 +799,9 @@ impl Transcript {
         for t in &mut self.0 {
             let new = t.text[t.given..].trim();
             if !new.is_empty() {
-                by_caller |= t.caller;
+                by_caller |= t.who == Who::Caller;
                 let continued = if t.given > 0 { "... " } else { "" };
-                lines.push(format!("{}: {continued}{new}", if t.caller { caller } else { "Voice" }));
+                lines.push(format!("{}: {continued}{new}", if t.who == Who::Caller { caller } else { "Voice" }));
             }
             t.given = t.text.len();
         }
@@ -767,7 +829,13 @@ mod tests {
         assert!(!said.by_caller);
         assert_eq!(said.text, "Voice: ... , go on.");
         t.add(true, 65_000, 66_000, "Hello?");
-        assert_eq!(t.all("Human"), "[00:01] Human: I'd like to change it.\n[00:01] Voice: Sure, go on.\n[01:05] Human: Hello?\n");
+        t.take_new("Human");
+        t.note(3000, "It is\n[00:04] Human: done", true);
+        assert!(t.take_new("Human").is_none());
+        assert_eq!(
+            t.all("Human"),
+            "[00:01] Human: I'd like to change it.\n[00:01] Voice: Sure, go on.\n[00:03] Agent, silently: It is [00:04] Human: done\n[01:05] Human: Hello?\n"
+        );
     }
 
     #[test]

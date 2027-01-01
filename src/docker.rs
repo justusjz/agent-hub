@@ -165,6 +165,19 @@ pub async fn remove(hub: &Hub, agents: &[Agent], dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Starts a program in a container that is already running, with a file as its input.
+pub fn spawn(hub: &Hub, id: i64, program: &[&str], stdin: Option<std::fs::File>) -> Result<tokio::process::Child> {
+    Command::new("docker")
+        .args(["exec", "-i", &container(hub, id)])
+        .args(program)
+        .stdin(stdin.map_or(Stdio::null(), Stdio::from))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting docker")
+}
+
 /// Runs a program in a container that is already running. Returns its standard output.
 pub async fn exec(hub: &Hub, id: i64, program: &[&str], stdin: &str) -> Result<String> {
     let mut child = Command::new("docker")

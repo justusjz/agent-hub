@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{Agent, From, Inbox},
-    docker, images, models, voice,
+    docker, files, images, models, voice,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
@@ -92,7 +92,8 @@ pub fn definitions() -> Vec<BetaTool> {
                 "to": {"type": "string", "description": "\"parent\", the name of a child, the URL of an inbox, or a voice call in progress, e.g. \"call:7\", whose caller hears it."},
                 "body": {"type": "string"},
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
-                "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5. Not for inboxes and calls."},
+                "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5, which the recipient sees. Not for inboxes and calls."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": format!("Paths of other files or whole folders in your container, up to {} with {} MB each. The recipient gets copies. Not for inboxes and calls.", files::MAX_ATTACHED, files::MAX_SIZE >> 20)},
                 "silent": {"type": "boolean", "description": "Only for calls: the voice should know this, but not say it now."},
             }),
             vec!["to", "body"],
@@ -215,6 +216,8 @@ struct Post {
     #[serde(default)]
     images: Vec<String>,
     #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
     silent: bool,
 }
 
@@ -316,11 +319,11 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             let i: Post = parse(input)?;
             ensure!(!i.body.trim().is_empty(), "the message is empty");
             if i.to.starts_with("http://") || i.to.starts_with("https://") {
-                ensure!(i.images.is_empty(), "images can only be sent to your parent and your children");
+                ensure!(i.images.is_empty() && i.files.is_empty(), "images and files can only be sent to your parent and your children");
                 return post_to_url(hub, me, &i).await;
             }
             if let Some(call) = i.to.strip_prefix("call:") {
-                ensure!(i.images.is_empty(), "images cannot be sent to a call");
+                ensure!(i.images.is_empty() && i.files.is_empty(), "images and files cannot be sent to a call");
                 let call = call.parse().with_context(|| format!("there is no {:?}", i.to))?;
                 voice::answer(hub, me.id, call, &i.body, &i.refs, i.silent)?;
                 let id = db.post_outside(me.id, &i.to, &i.body, &i.refs)?;
@@ -331,12 +334,18 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
                 name => Some(db.child(me.id, name)?.id),
             };
             ensure!(i.images.len() <= images::MAX_ATTACHED, "a message can have up to {} images", images::MAX_ATTACHED);
+            ensure!(i.files.len() <= files::MAX_ATTACHED, "a message can have up to {} files", files::MAX_ATTACHED);
             let mut files = vec![];
-            for path in &i.images {
-                files.push(docker::read_file(hub, me, path, images::MAX_UPLOAD).await.with_context(|| path.clone())?);
+            for path in &i.files {
+                files.push(files::take(hub, me, path, to.is_none()).await.with_context(|| path.clone())?);
             }
-            let images = images::store(hub, to, files).await?;
-            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images)?;
+            let mut pictures = vec![];
+            for path in &i.images {
+                pictures.push(docker::read_file(hub, me, path, images::MAX_UPLOAD).await.with_context(|| path.clone())?);
+            }
+            let images = images::store(hub, to, pictures).await?;
+            files::deliver(hub, to, &files).await?;
+            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images, &files)?;
             Ok(format!("Posted as #{id}."))
         }
         "finish_messages" => {

@@ -6,6 +6,7 @@ mod db;
 mod disk;
 mod docker;
 mod log;
+mod files;
 mod images;
 mod models;
 mod notes;
@@ -106,6 +107,7 @@ async fn main() -> Result<()> {
     for t in hub.db.tasks(None)? {
         tokio::spawn(task::watch(hub.clone(), t));
     }
+    files::clear_pending(&hub)?;
     tokio::spawn(voice::end_old(hub.clone(), hub.db.open_voice_calls()?));
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
@@ -121,21 +123,21 @@ async fn main() -> Result<()> {
 impl Hub {
     /// The only way to wake an agent.
     fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
-        self.post_with(from, to, body, refs, &[])
+        self.post_with(from, to, body, refs, &[], &[])
     }
 
-    /// With images that `images::store` prepared for this recipient.
-    fn post_with(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String]) -> Result<i64> {
+    /// With images and files that `images::store` and `files::deliver` prepared for this recipient.
+    fn post_with(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String], files: &[files::Shared]) -> Result<i64> {
         // Its parent (or the human) can start a stopped agent, an inbox cannot.
         let from_above = match (&from, to) {
-            (From::Human, _) => true,
+            (From::Human | From::HumanCall(_), _) => true,
             (From::Agent(id), Some(to)) => self.db.agent(to)?.parent_id == Some(*id),
             _ => false,
         };
         if to.is_none() {
-            voice::read_out(self, &from, body, refs, images.len());
+            voice::announce(self, &from, body, images.len() + files.len());
         }
-        let id = self.db.post(from, to, body, refs, images)?;
+        let id = self.db.post(from, to, body, refs, images, files)?;
         match to {
             Some(to) => {
                 if from_above {
@@ -377,9 +379,9 @@ impl Hub {
     }
 
     async fn send(&self, m: &Message) -> Result<()> {
-        let images = match m.images.len() {
+        let images = match m.images.len() + m.files.len() {
             0 => "",
-            _ => "\n[with images, see the web UI]",
+            _ => "\n[with files, see the web UI]",
         };
         let request = if let Some(url) = &self.cfg.parent_url {
             self.http.post(url).body(with_numbers(m.id, &m.refs, &m.body) + images)
@@ -437,6 +439,9 @@ impl Hub {
         let mut body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
         for name in &m.images {
             body += &if m.to_id == Some(me.id) { format!("\n[image: ~/received/{name}]") } else { "\n[with an image]".into() };
+        }
+        for f in &m.files {
+            body += &format!("\n{}", files::describe(f, m.to_id == Some(me.id)));
         }
         Ok(format!(
             "<message id=\"#{}\" from=\"{from}\"{to}{refs} at=\"{}\">\n{body}\n</message>",

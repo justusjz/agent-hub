@@ -30,6 +30,8 @@ function meter(used, limit) {
   return el('span', { className: 'meter' + (share > .8 ? ' high' : '') }, fill)
 }
 
+const size = bytes => bytes < 1000 ? bytes + ' bytes' : bytes < 1e6 ? (bytes / 1000).toFixed(1) + ' KB' : (bytes / 1e6).toFixed(1) + ' MB'
+
 let toastTimer
 /// Without a duration, it stays until the next one.
 function toast(text, { bad = false, seconds = 5 } = {}) {
@@ -149,6 +151,11 @@ function message(m, names) {
       const src = '/api/images/' + name
       return el('a', { href: src, target: '_blank' }, el('img', { src, alt: 'Image in message #' + m.id }))
     })),
+    m.files.length > 0 && div('chips', ...m.files.map(f => {
+      const parts = [el('b', {}, f.name + (f.folder ? '/' : '')), el('span', {}, size(f.size))]
+      // What you sent is a tar file, and what you get is a zip file.
+      return f.kept ? el('a', { className: 'chip file', download: '', href: `/api/files/${f.id}/${encodeURIComponent(f.name + (f.folder ? mine ? '.tar' : '.zip' : ''))}` }, ...parts) : el('span', { className: 'chip file' }, ...parts)
+    })),
     div('meta foot',
       link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, names ? time(m.created_at) : clock(m.created_at)),
       mine && !names && el('span', {}, open ? 'not finished yet' : '✓ finished'),
@@ -157,22 +164,58 @@ function message(m, names) {
         button('Reply', () => { replyTo.add(m.id); showRefs(); $('body').focus() }))))
 }
 
+let transcripts = new Map() // of the calls that are unfolded, by id
+
+/// One line for a whole call, which unfolds to what was said.
+function callEntry(c) {
+  const text = transcripts.get(c.id)
+  const minutes = Math.round((c.ended_at - c.started_at) / 60)
+  const length = !c.ended_at ? 'in progress' : minutes < 1 ? 'less than a minute' : minutes === 1 ? '1 minute' : `${minutes} minutes`
+  const names = { Human: 'you', Voice: 'voice', Agent: 'root to the voice', 'Agent, silently': 'root to the voice, silently' }
+  const toggle = el('button', { type: 'button', onclick: () => act(async () => { if (!transcripts.delete(c.id)) await loadTranscript(c) }) },
+    el('b', {}, 'You called root'), el('span', {}, length), el('span', { title: time(c.started_at) }, clock(c.started_at)), el('span', { className: 'fold' }, text === undefined ? 'Show' : 'Hide'))
+  toggle.setAttribute('aria-expanded', text !== undefined)
+  return el('article', { id: 'c' + c.id, className: 'call' }, toggle, text !== undefined && div('said',
+    ...text.split('\n').map(l => l.match(/^\[([\d:]+)\] (Human|Voice|Agent, silently|Agent): (.*)$/) || l && [l, '', '', l]).filter(Boolean).map(([, at, who, said]) =>
+      el('p', { className: who.startsWith('Agent') ? 'dim' : '' }, el('b', { title: at }, names[who] || ''), ' ', said)),
+    !text && el('p', { className: 'dim' }, 'Nobody said anything.')))
+}
+
+async function loadTranscript(c) {
+  transcripts.set(c.id, (await api('/calls/' + c.id)).text)
+}
+
+let endedCalls = new Set() // whose transcript is complete
+
 async function showMessages(target, agents) {
-  for (const m of await api('/messages')) messages.set(m.id, m)
+  const [page, calls] = await Promise.all([api('/messages'), api('/calls')])
+  for (const m of page) messages.set(m.id, m)
+  for (const c of calls) {
+    if (transcripts.has(c.id) && !endedCalls.has(c.id)) await loadTranscript(c)
+    if (transcripts.has(c.id) && c.ended_at) endedCalls.add(c.id)
+  }
   // Follow links to messages that are further back.
   while (target && !messages.has(target) && Math.min(...messages.keys()) > target) if (!await older()) break
   const list = [...messages.values()].sort((a, b) => a.id - b.id)
   const more = list.length >= 100 && button('Show older messages', () => act(older), 'older')
   const root = agents.find(a => a.parent_id === null)
   const working = root?.running && div('working', el('i'), el('i'), el('i'), el('span', {}, 'root is working'))
-  if (!list.length) return [div('empty', el('h1', {}, 'What should your agents do?'),
+  if (!list.length && !calls.length) return [div('empty', el('h1', {}, 'What should your agents do?'),
     el('p', {}, 'Write to root, the agent at the top. It creates others for whatever you need and keeps you informed.')), working]
   const out = [more]
   let last
-  for (const m of list) {
-    if (day(m.created_at) !== last) out.push(div('day', last = day(m.created_at)))
-    out.push(message(m))
+  const add = (at, entry) => {
+    if (day(at) !== last) out.push(div('day', last = day(at)))
+    out.push(entry)
   }
+  // Calls from before the oldest message that is loaded come with the older ones.
+  const left = calls.filter(c => !more || c.started_at >= list[0].created_at).reverse()
+  const addCalls = until => { while (left.length && left[0].started_at < until) { const c = left.shift(); add(c.started_at, callEntry(c)) } }
+  for (const m of list) {
+    addCalls(m.created_at)
+    add(m.created_at, message(m))
+  }
+  addCalls(Infinity)
   return [...out, working]
 }
 
@@ -202,13 +245,21 @@ async function older() {
   return page.length
 }
 
+let sending = false
 $('composer').onsubmit = e => {
   e.preventDefault()
+  if (sending) return
+  sending = true
+  $('send').disabled = true
   act(async () => {
+    if (uploads.some(u => !u.id)) toast('The message is sent when the files are uploaded', { seconds: 0 })
+    await Promise.all(uploads.map(u => u.done))
     const body = $('body').value
-    if (!body.trim() && !pictures.length) return
-    await api('/messages', { body, refs: [...replyTo], images: pictures.map(p => p.slice(p.indexOf(',') + 1)) })
+    if (!body.trim() && !pictures.length && !uploads.length) return
+    await api('/messages', { body, refs: [...replyTo], images: pictures.map(p => p.slice(p.indexOf(',') + 1)), files: uploads.map(({ id, name, folder }) => ({ id, name, folder })) })
+    toast('')
     pictures = []
+    uploads = []
     showPictures()
     for (const id of replyTo) if (messages.has(id)) messages.get(id).handled_at = 1
     $('body').value = ''
@@ -217,7 +268,7 @@ $('composer').onsubmit = e => {
     showRefs()
     if (location.hash === '#open') toast('Sent')
     else followEnd = true
-  })
+  }).finally(() => { sending = false; $('send').disabled = false })
 }
 function grow() {
   const [b, y, atEnd] = [$('body'), scrollY, isAtEnd()]
@@ -230,17 +281,49 @@ $('body').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) 
 
 // Images to send, as data URLs.
 let pictures = []
+// Files and folders to send. They are uploaded at once, so that sending is quick.
+let uploads = []
+const maxUpload = 500 * 2 ** 20
 
 function showPictures() {
   $('pictures').replaceChildren(...pictures.map((src, i) => div('picture', el('img', { src, alt: 'Image to send' }),
-    el('button', { type: 'button', ariaLabel: 'Remove image', onclick: () => { pictures.splice(i, 1); showPictures() } }, '✕'))))
+    el('button', { type: 'button', ariaLabel: 'Remove image', onclick: () => { pictures.splice(i, 1); showPictures() } }, '✕'))),
+  ...uploads.map(u => el('span', { className: 'chip file' }, el('b', {}, u.name + (u.folder ? '/' : '')), el('span', {}, u.id ? size(u.size) : `${Math.floor(u.share * 100)} %`),
+    button('✕', () => { uploads = uploads.filter(x => x !== u); u.request.abort(); showPictures() }))))
 }
 
-async function addPictures(files) {
+function upload(name, blob, folder) {
+  if (uploads.length >= 10) return toast('A message can have up to 10 files', { bad: true })
+  if (blob.size > maxUpload) return toast(`${name} is larger than 500 MB`, { bad: true })
+  const request = new XMLHttpRequest() // fetch does not tell the progress
+  const u = { name, folder, size: blob.size, share: 0, request }
+  uploads.push(u)
+  u.done = new Promise((done, failed) => {
+    request.upload.onprogress = e => { u.share = e.loaded / e.total; showPictures() }
+    request.onload = () => {
+      let reply = {}
+      try { reply = JSON.parse(request.responseText) } catch { /* not from the hub */ }
+      if (request.status !== 200) return failed(new Error(reply.error || `The hub answered ${request.status}`))
+      u.id = reply.id
+      showPictures()
+      done()
+    }
+    request.onerror = () => failed(new Error('The connection was lost'))
+    request.onabort = () => done()
+  })
+  u.done.catch(e => {
+    uploads = uploads.filter(x => x !== u)
+    showPictures()
+    toast(`${name} was not uploaded: ${e.message}`, { bad: true, seconds: 10 })
+  })
+  request.open('POST', '/api/uploads')
+  request.send(blob)
+}
+
+async function addFiles(files) {
   for (const file of files) {
-    if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) toast('Only PNG, JPEG, GIF and WebP images can be sent', { bad: true })
-    else if (file.size > 10 << 20) toast(`${file.name} is larger than 10 MB`, { bad: true })
-    else if (pictures.length >= 5) toast('A message can have up to 5 images', { bad: true })
+    const image = /^image\/(png|jpeg|gif|webp)$/.test(file.type) && file.size <= 10 << 20
+    if (!image || pictures.length >= 5) upload(file.name, file, false)
     else pictures.push(await new Promise((done, failed) => {
       const reader = new FileReader()
       reader.onload = () => done(reader.result)
@@ -252,21 +335,82 @@ async function addPictures(files) {
   $('body').focus()
 }
 
+/// The files have paths that start with the name of the folder.
+function addFolder(name, files) {
+  if (files.length) upload(name, tar(files), true)
+  else toast(`${name} has no files`, { bad: true })
+  showPictures()
+  $('body').focus()
+}
+
+/// One archive of all files. It only refers to them, so they are read while they are sent.
+function tar(files) {
+  const bytes = text => new TextEncoder().encode(text)
+  const header = (path, length, type, modified) => {
+    const h = new Uint8Array(512)
+    const put = (at, text) => h.set(bytes(text), at)
+    const number = (n, digits) => n.toString(8).padStart(digits, '0')
+    h.set(bytes(path).slice(0, 100))
+    put(100, '0000644\0' + '0000000\0' + '0000000\0' + number(length, 11) + '\0' + number(Math.floor(modified / 1000), 11) + '\0' + '        ' + type)
+    put(257, 'ustar  \0')
+    put(148, number(h.reduce((a, b) => a + b, 0), 6) + '\0 ')
+    return h
+  }
+  const padding = length => new Uint8Array((512 - length % 512) % 512)
+  const parts = []
+  for (const { path, file } of files) {
+    const long = bytes(path + '\0')
+    if (long.length > 100) parts.push(header('././@LongLink', long.length, 'L', 0), long, padding(long.length))
+    parts.push(header(path, file.size, '0', file.lastModified), file, padding(file.size))
+  }
+  return new Blob([...parts, new Uint8Array(1024)])
+}
+
+/// All files below a folder that was dropped.
+async function walk(entry, path = entry.name) {
+  if (entry.isFile) return [{ path, file: await new Promise((done, failed) => entry.file(done, failed)) }]
+  const reader = entry.createReader()
+  const out = []
+  for (let some; (some = await new Promise((done, failed) => reader.readEntries(done, failed))).length;) { // not all at once
+    for (const e of some) out.push(...await walk(e, `${path}/${e.name}`))
+  }
+  return out
+}
+
 const canAdd = () => !$('composer').hidden && !document.querySelector('dialog')
-$('picture').onclick = () => $('files').click()
-$('files').onchange = async e => { await addPictures([...e.target.files]); e.target.value = '' }
+function showMenu(on) {
+  $('attach-menu').hidden = !on
+  $('attach').ariaExpanded = String(on)
+}
+$('attach').onclick = () => 'webkitdirectory' in HTMLInputElement.prototype ? showMenu($('attach-menu').hidden) : $('files').click()
+document.addEventListener('click', e => { if (!e.target.closest('#attach')) showMenu(false) })
+document.addEventListener('keydown', e => { if (e.key === 'Escape') showMenu(false) })
+$('add-files').onclick = () => $('files').click()
+$('add-folder').onclick = () => $('folder').click()
+$('files').onchange = async e => { await addFiles([...e.target.files]); e.target.value = '' }
+$('folder').onchange = e => {
+  const files = [...e.target.files].map(file => ({ path: file.webkitRelativePath, file }))
+  if (files.length) addFolder(files[0].path.split('/')[0], files)
+  e.target.value = ''
+}
 document.addEventListener('paste', e => {
   const files = [...e.clipboardData.files]
   // Office programs add a picture of copied text, which is not what anybody wants to paste.
   if (!canAdd() || !files.length || e.clipboardData.types.includes('text/plain')) return
   e.preventDefault()
-  addPictures(files)
+  addFiles(files)
 })
 document.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() })
-document.addEventListener('drop', e => {
-  if (!e.dataTransfer.files.length) return
+document.addEventListener('drop', async e => {
+  if (!e.dataTransfer.types.includes('Files')) return
   e.preventDefault() // or the browser would open the file
-  if (canAdd()) addPictures([...e.dataTransfer.files])
+  if (!canAdd()) return
+  // Both are only there until the first await.
+  const items = [...e.dataTransfer.items].filter(i => i.kind === 'file').map(i => [i.webkitGetAsEntry(), i.getAsFile()])
+  try {
+    await addFiles(items.filter(([entry]) => !entry?.isDirectory).map(([, file]) => file))
+    for (const [entry] of items) if (entry?.isDirectory) addFolder(entry.name, await walk(entry))
+  } catch (e) { toast(`This cannot be read: ${e.message}`, { bad: true }) }
 })
 
 // --- talking to root ---
@@ -339,8 +483,6 @@ function callEvent(c, e) {
     c[who] = (e.start_ms - c[who + 'End'] < 2000 ? c[who] : '') + e.delta
     c[who + 'End'] = e.end_ms
     c.last = who
-  } else if (e.type === 'session.delegation.created') {
-    followEnd = true // root's answer also appears in the chat
   } else if (e.type === 'session.closed') return hangUp(c, 'The call is over')
   showCall()
 }
@@ -564,8 +706,8 @@ async function showAgent(id, agents) {
     section('Brief', null, markdown(d.agent.brief)),
     alive && section('Memory', memory && link(fileLink(id, 'MEMORY.md'), 'Open'),
       d.memory?.trim() ? div('excerpt', markdown(d.memory.slice(0, 5000))) : el('p', { className: 'dim' }, 'It has not written down anything yet.'),
-      memory?.size > d.memory_shown && el('p', { className: 'warn' }, `MEMORY.md has ${kb(memory.size)}, but the agent only sees the first ${kb(d.memory_shown)}.`),
-      notes.length > 0 && table(['Note', 'Size', 'Changed'], notes.map(n => el('tr', {}, cell(link(fileLink(id, n.path), n.path.slice(6))), cell(kb(n.size)), cell(time(n.changed_at)))))),
+      memory?.size > d.memory_shown && el('p', { className: 'warn' }, `MEMORY.md has ${size(memory.size)}, but the agent only sees the first ${size(d.memory_shown)}.`),
+      notes.length > 0 && table(['Note', 'Size', 'Changed'], notes.map(n => el('tr', {}, cell(link(fileLink(id, n.path), n.path.slice(6))), cell(size(n.size)), cell(time(n.changed_at)))))),
     alive && section('Secrets', button('Add secret', () => act(() => addSecret(id)), 'quiet'),
       d.secrets.length ? div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s, button('✕', () => {
         if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
@@ -583,7 +725,6 @@ async function showAgent(id, agents) {
 }
 
 const fileLink = (id, path) => `#f${id}/${encodeURIComponent(path)}`
-const kb = bytes => bytes < 1000 ? bytes + ' bytes' : (bytes / 1000).toFixed(1) + ' KB'
 let plain = false // show files as they are instead of formatted
 
 async function showFile(id, file, agents) {

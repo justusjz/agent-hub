@@ -58,16 +58,24 @@ effort to "don't send". The share of cached input shows whether prompt caching w
 are several times as expensive. API keys are stored in `hub.db`. Claude Opus 5.6 requires 30-day data
 retention in your Anthropic organization.
 
+## Files
+
+*Attach* next to the message box sends images, other files and whole folders, as does dropping them on the page.
+Agents find them in `~/received`, folders unpacked. They can send files and folders as well, to you and to each
+other. You get folders as a zip file. Each file or folder can have up to 500 MB, and a message up to 10 of them.
+Browsers do not tell which files are executable, so agents may have to `chmod +x` programs from your folders.
+
 ## Voice
 
 Set up *Voice* on the page *Models* with an OpenAI API key. Then *Talk* next to the message box calls root.
 
 [GPT-Live](https://developers.openai.com/api/docs/guides/live) listens and speaks, and the sound goes directly
-between it and your browser. It is only the voice: when it needs root, the hub posts what was said as a message
-from you, and everything root posts to you is read out. It is all in the chat as well. The voice also knows
-what you have not answered yet, and root marks what you deal with in a call as done. At the start of a call
-with root, OpenAI gets the last and the unanswered messages of the chat and the list of agents. It gets nothing
-of that on other voice lines, only what the agent wrote for it.
+between it and your browser. It is only the voice: when it needs root, root gets what was said, and answers
+in the call. The chat only shows that there was a call, which unfolds to all that was said, also by root to the
+voice. What is ready after you hang up comes as a message. The voice also knows what you have not answered yet,
+and root marks what you deal with in a call as done. At the start of a call with root, OpenAI gets the last and
+the unanswered messages of the chat, the end of the last call and the list of agents. It gets nothing of that on
+other voice lines, only what the agent wrote for it.
 
 With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,
 for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The agent
@@ -113,6 +121,7 @@ $DATA_DIR/hub.db                            agents, messages, costs, API keys of
 $DATA_DIR/agents/root/home                  root's home directory
 $DATA_DIR/agents/root/logs                  one text file for each run and each call
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
+$DATA_DIR/uploads                           what you sent and got in messages, never deleted
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
 ```
 
@@ -153,6 +162,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/log.rs` | Log files |
 | `src/secrets.rs` | Storing secrets and hiding them from the model |
 | `src/images.rs` | Showing images to agents |
+| `src/files.rs` | Files and folders in messages |
 | `src/notes.rs` | Showing an agent's memory and notes in the web UI |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |

@@ -3,13 +3,13 @@
 use crate::{
     Hub,
     db::{From, today},
-    docker, images,
+    docker, files, images,
     models::{self, Model, Provider},
     notes, secrets, voice,
 };
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
@@ -49,6 +49,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
     let api = Router::new()
         .route("/messages", get(messages).post(post_message).layer(DefaultBodyLimit::max(70 << 20))) // with images
         .route("/images/{name}", get(image))
+        .route("/uploads", post(upload))
+        .route("/files/{id}/{name}", get(download))
         .route("/messages/{id}/done", post(done))
         .route("/agents", get(agents))
         .route("/agents/{id}", get(agent))
@@ -68,7 +70,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/runs/{id}", get(run))
         .route("/voice", post(save_voice))
         .route("/voice/delete", post(delete_voice))
-        .route("/calls", post(call_root))
+        .route("/calls", get(calls).post(call_root))
+        .route("/calls/{id}", get(transcript))
         .route("/calls/{id}/end", post(end_call))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
@@ -158,16 +161,41 @@ struct NewMessage {
     /// Files in base64.
     #[serde(default)]
     images: Vec<String>,
+    /// From `upload`.
+    #[serde(default)]
+    files: Vec<files::Shared>,
+}
+
+/// One file, or a folder as a tar file, for a message that is sent later.
+async fn upload(State(hub): S, body: Body) -> Reply {
+    let (id, size) = files::upload(&hub, body.into_data_stream()).await.map_err(bad)?;
+    Ok(Json(json!({"id": id, "size": size})))
+}
+
+/// The name in the URL is only there for the browser, which saves the file under it. It never shows the file,
+/// because a page by an agent could then act as the human.
+async fn download(State(hub): S, Path((id, _)): Path<(String, String)>) -> Result<Response, Error> {
+    let (file, size) = files::open(&hub, &id).await.map_err(|e| Error(StatusCode::NOT_FOUND, e.to_string()))?;
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+        (header::CONTENT_DISPOSITION, "attachment".into()),
+        (header::CONTENT_LENGTH, size.to_string()),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::CACHE_CONTROL, "private, no-store".into()),
+    ];
+    Ok((headers, files::stream(file)).into_response())
 }
 
 async fn post_message(State(hub): S, Json(m): Json<NewMessage>) -> Reply {
-    if m.body.trim().is_empty() && m.images.is_empty() {
+    if m.body.trim().is_empty() && m.images.is_empty() && m.files.is_empty() {
         return Err(Error(StatusCode::BAD_REQUEST, "the message is empty".into()));
     }
     let root = hub.db.root()?.ok_or_else(|| anyhow::anyhow!("no root agent"))?;
-    let files = m.images.iter().map(|i| BASE64_STANDARD.decode(i)).collect::<Result<_, _>>()?;
-    let images = images::store(&hub, Some(root.id), files).await.map_err(bad)?;
-    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images)?;
+    let pictures = m.images.iter().map(|i| BASE64_STANDARD.decode(i)).collect::<Result<_, _>>()?;
+    let images = images::store(&hub, Some(root.id), pictures).await.map_err(bad)?;
+    let files = files::uploaded(&hub, m.files).await.map_err(bad)?;
+    files::deliver(&hub, Some(root.id), &files).await?;
+    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images, &files)?;
     // Answering a message finishes it.
     for r in m.refs {
         hub.db.finish(None, r)?;
@@ -409,6 +437,18 @@ async fn delete_voice(State(hub): S, Json(_): Json<Value>) -> Reply {
 #[derive(Deserialize)]
 struct Offer {
     sdp: String,
+}
+
+/// The human's calls, for the chat.
+async fn calls(State(hub): S) -> Reply {
+    Ok(Json(json!(hub.db.human_calls()?)))
+}
+
+async fn transcript(State(hub): S, Path(id): Path<i64>) -> Reply {
+    let Some(call) = hub.db.human_calls()?.into_iter().find(|c| c.id == id) else {
+        return Err(Error(StatusCode::NOT_FOUND, "no such call".into()));
+    };
+    Ok(Json(json!({"text": voice::transcript(&hub, &call)?})))
 }
 
 /// The human calls root.
