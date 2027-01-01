@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{Agent, From, Inbox},
-    docker, images, models,
+    docker, images, models, voice,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
@@ -89,10 +89,11 @@ pub fn definitions() -> Vec<BetaTool> {
              other text you write is not seen by anybody. Wakes the recipient. A child that \
              was stopped is started again. Returns the message's number.",
             json!({
-                "to": {"type": "string", "description": "\"parent\", the name of a child, or the URL of an inbox."},
+                "to": {"type": "string", "description": "\"parent\", the name of a child, the URL of an inbox, or a voice call in progress, e.g. \"call:7\", whose caller hears it."},
                 "body": {"type": "string"},
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
-                "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5. Not for inboxes."},
+                "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5. Not for inboxes and calls."},
+                "silent": {"type": "boolean", "description": "Only for calls: the voice should know this, but not say it now."},
             }),
             vec!["to", "body"],
         ),
@@ -122,6 +123,20 @@ pub fn definitions() -> Vec<BetaTool> {
             }),
             vec!["name", "description"],
         ),
+        (
+            "create_voice_line",
+            "Create a voice line: a URL for WebRTC calls, with which people can talk to you. A voice model speaks with them, and \
+             you get what was said as text. Give the URL to a program that connects a microphone, a phone or a meeting to it.",
+            json!({
+                "name": {"type": "string", "description": "Lowercase letters, digits and dashes."},
+                "callers": {"type": "string", "description": "A note to yourself, shown with everything said on this line: who has the URL, what for, and how far you trust whoever speaks there."},
+                "instructions": {"type": "string", "description": "What the voice should know and how it should behave, e.g. who it speaks for, when to ask you and when to be quiet. Callers may get to know it."},
+                "greeting": {"type": "string", "description": "What the voice says first. Leave out if it should wait until somebody speaks."},
+                "update_minutes": {"type": "integer", "description": "Also get what was said every so many minutes, e.g. for taking notes. Each update wakes you, which costs money. Leave out to get only what the voice needs you for, and the rest at the end."},
+            }),
+            vec!["name", "callers", "instructions"],
+        ),
+        ("delete_voice_line", "Delete one of your voice lines. Its URL stops working and its calls end.", json!({"name": {"type": "string"}}), vec!["name"]),
         ("delete_inbox", "Delete one of your inboxes. Its URL stops working.", json!({"name": {"type": "string"}}), vec!["name"]),
     ];
     list.into_iter()
@@ -178,6 +193,16 @@ struct CreateInbox {
 }
 
 #[derive(Deserialize)]
+struct CreateVoiceLine {
+    name: String,
+    callers: String,
+    instructions: String,
+    #[serde(default)]
+    greeting: String,
+    update_minutes: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct Post {
     to: String,
     body: String,
@@ -185,6 +210,8 @@ struct Post {
     refs: Vec<i64>,
     #[serde(default)]
     images: Vec<String>,
+    #[serde(default)]
+    silent: bool,
 }
 
 #[derive(Deserialize)]
@@ -288,6 +315,13 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
                 ensure!(i.images.is_empty(), "images can only be sent to your parent and your children");
                 return post_to_url(hub, me, &i).await;
             }
+            if let Some(call) = i.to.strip_prefix("call:") {
+                ensure!(i.images.is_empty(), "images cannot be sent to a call");
+                let call = call.parse().with_context(|| format!("there is no {:?}", i.to))?;
+                voice::answer(hub, me.id, call, &i.body, &i.refs, i.silent)?;
+                let id = db.post_outside(me.id, &i.to, &i.body, &i.refs)?;
+                return Ok(format!("Posted as #{id}. The voice {}.", if i.silent { "knows it now" } else { "is saying it" }));
+            }
             let to = match i.to.as_str() {
                 "parent" => me.parent_id,
                 name => Some(db.child(me.id, name)?.id),
@@ -329,6 +363,30 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             let inbox = Inbox { token, agent_id: me.id, name: i.name, description: i.description };
             db.create_inbox(&inbox)?;
             Ok(inbox_urls(hub, &inbox))
+        }
+        "create_voice_line" => {
+            let i: CreateVoiceLine = parse(input)?;
+            check_name(&i.name)?;
+            ensure!(db.voice()?.is_some(), "voice is not set up. The human can do that in the web UI, on the page Models");
+            ensure!(!db.lines(me.id)?.iter().any(|x| x.name == i.name), "you already have a voice line named {:?}", i.name);
+            ensure!(i.instructions.len() + i.greeting.len() <= 20_000, "the instructions are too long");
+            ensure!(i.update_minutes.is_none_or(|m| (1..=600).contains(&m)), "update_minutes must be between 1 and 600");
+            let line = voice::Line {
+                token: crate::random_token(),
+                agent_id: me.id,
+                name: i.name,
+                callers: i.callers,
+                instructions: i.instructions,
+                greeting: i.greeting,
+                update_minutes: i.update_minutes,
+            };
+            db.create_line(&line)?;
+            Ok(voice::urls(hub, &line))
+        }
+        "delete_voice_line" => {
+            let i: Name = parse(input)?;
+            ensure!(db.delete_line(me.id, &i.name)?, "you have no voice line named {:?}", i.name);
+            Ok("Deleted.".into())
         }
         "delete_inbox" => {
             let i: Name = parse(input)?;

@@ -95,3 +95,35 @@ CREATE TABLE IF NOT EXISTS calls (              -- one row per model call, for b
   cost REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS agent_calls ON calls(agent_id, at);
+
+CREATE TABLE IF NOT EXISTS voice (              -- at most one row
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  url TEXT NOT NULL,                            -- empty: OpenAI itself
+  key TEXT NOT NULL,
+  model TEXT NOT NULL,
+  voice TEXT NOT NULL,
+  price REAL NOT NULL                           -- USD per minute
+);
+
+CREATE TABLE IF NOT EXISTS voice_lines (
+  token TEXT PRIMARY KEY,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  name TEXT NOT NULL,
+  callers TEXT NOT NULL,                        -- who has the URL and how far to trust them
+  instructions TEXT NOT NULL,                   -- for the voice
+  greeting TEXT NOT NULL,                       -- empty: the voice waits for the caller
+  update_minutes INTEGER,                       -- NULL: no regular updates
+  UNIQUE (agent_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS voice_calls (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  line TEXT,                                    -- NULL: the human, from the web UI
+  session TEXT NOT NULL DEFAULT '',             -- its id at the provider
+  started_at INTEGER NOT NULL,
+  ended_at INTEGER,
+  seconds INTEGER NOT NULL DEFAULT 0,           -- as billed
+  cost REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS agent_voice_calls ON voice_calls(agent_id, started_at);

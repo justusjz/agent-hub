@@ -5,16 +5,16 @@ use crate::{
     db::{From, today},
     docker, images,
     models::{self, Model, Provider},
-    notes, secrets,
+    notes, secrets, voice,
 };
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
@@ -66,13 +66,32 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/providers/{id}/delete", post(delete_provider))
         .route("/providers/{id}/models", get(available_models))
         .route("/runs/{id}", get(run))
+        .route("/voice", post(save_voice))
+        .route("/voice/delete", post(delete_voice))
+        .route("/calls", post(call_root))
+        .route("/calls/{id}/end", post(end_call))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
+    // Callable from any website, because the token in the URL is all that counts.
+    let lines = Router::new()
+        .route("/{token}", post(call_line).options(async || StatusCode::NO_CONTENT))
+        .route("/{token}/{call}", delete(end_line_call).options(async || StatusCode::NO_CONTENT))
+        .layer(middleware::map_response(async |mut r: Response| {
+            let allow = [
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::ACCESS_CONTROL_ALLOW_METHODS, "POST, DELETE"),
+                (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
+                (header::ACCESS_CONTROL_EXPOSE_HEADERS, "location"),
+            ];
+            r.headers_mut().extend(allow.map(|(name, value)| (name, HeaderValue::from_static(value))));
+            r
+        }));
     Router::new()
         .route("/", file("text/html; charset=utf-8", include_str!("../ui/index.html")))
         .route("/app.js", file("text/javascript; charset=utf-8", include_str!("../ui/app.js")))
         .route("/style.css", file("text/css; charset=utf-8", include_str!("../ui/style.css")))
         .nest("/api", api)
+        .nest("/voice", lines)
         .route("/inbox/{token}", post(inbox))
         .route("/hook/{token}", post(inbox)) // the old name
         .layer(DefaultBodyLimit::max(256 * 1024))
@@ -194,6 +213,8 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "path": hub.db.path(id)?.join("/"),
         "messages": hub.db.agent_messages(id)?,
         "inboxes": hub.db.inboxes(id)?,
+        "voice_lines": hub.db.lines(id)?,
+        "voice_calls": hub.db.voice_calls(id)?,
         "tasks": hub.db.tasks(Some(id))?,
         "model": models::of(&hub, &hub.db.agent(id)?)?.map(|(m, _)| m.name),
         "secrets": secrets::get(&hub, id)?.into_keys().collect::<Vec<_>>(), // never the values
@@ -288,6 +309,8 @@ async fn model_list(State(hub): S) -> Reply {
         "providers": hub.db.providers()?, // without their keys
         "models": hub.db.models()?,
         "usage": usage.collect::<serde_json::Map<_, _>>(),
+        "voice": hub.db.voice()?, // without its key
+        "voice_cost": hub.db.voice_cost()?,
         "known": models::KNOWN.map(|(name, .., limit)| json!({"name": name, "price": models::list_price(name), "context_limit": limit})),
     })))
 }
@@ -362,4 +385,66 @@ async fn inbox(State(hub): S, Path(token): Path<String>, body: Bytes) -> Reply {
         Ok(id) => Ok(Json(json!({"id": id}))),
         Err(e) => Err(Error(StatusCode::TOO_MANY_REQUESTS, format!("{e:#}"))),
     }
+}
+
+// --- voice ---
+
+async fn save_voice(State(hub): S, Json(mut s): Json<voice::Settings>) -> Reply {
+    s.key = s.key.trim().into();
+    s.url = s.url.trim().trim_end_matches('/').trim_end_matches("/v1").into();
+    s.check().map_err(bad)?;
+    if s.key.is_empty() && hub.db.voice()?.is_none() {
+        return Err(Error(StatusCode::BAD_REQUEST, "the API key is missing".into()));
+    }
+    hub.db.save_voice(&s)?;
+    Ok(Json(json!({})))
+}
+
+async fn delete_voice(State(hub): S, Json(_): Json<Value>) -> Reply {
+    hub.db.delete_voice()?;
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct Offer {
+    sdp: String,
+}
+
+/// The human calls root.
+async fn call_root(State(hub): S, Json(offer): Json<Offer>) -> Reply {
+    let (id, sdp) = voice::start(&hub, None, &offer.sdp).await.map_err(bad)?;
+    Ok(Json(json!({"id": id, "sdp": sdp})))
+}
+
+async fn end_call(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    voice::hang_up(&hub, id);
+    Ok(Json(json!({})))
+}
+
+/// Works like WHIP, which some WebRTC programs know: an SDP offer in, an answer out, and a URL for hanging up.
+async fn call_line(State(hub): S, Path(token): Path<String>, offer: String) -> Result<Response, Error> {
+    let Some(line) = hub.db.line(&token)? else {
+        return Err(Error(StatusCode::NOT_FOUND, "no such voice line".into()));
+    };
+    match voice::start(&hub, Some(line), &offer).await {
+        Ok((id, answer)) => {
+            let headers = [(header::CONTENT_TYPE, "application/sdp".into()), (header::LOCATION, format!("/voice/{token}/{id}"))];
+            Ok((StatusCode::CREATED, headers, answer).into_response())
+        }
+        Err(e) => {
+            eprintln!("a call on a voice line failed: {e:#}");
+            // Without details, because the caller may be a stranger.
+            Err(Error(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))
+        }
+    }
+}
+
+async fn end_line_call(State(hub): S, Path((token, id)): Path<(String, i64)>) -> Reply {
+    let line = hub.db.line(&token)?;
+    let calls = line.map(|l| hub.db.voice_calls(l.agent_id).map(|calls| (l, calls))).transpose()?;
+    let mine = calls.is_some_and(|(l, calls)| calls.iter().any(|c| c.id == id && c.line.as_deref() == Some(&l.name)));
+    if !mine || !voice::hang_up(&hub, id) {
+        return Err(Error(StatusCode::NOT_FOUND, "no such call".into()));
+    }
+    Ok(Json(json!({})))
 }

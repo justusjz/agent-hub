@@ -20,11 +20,11 @@ def sh(*args, check=True):
     return r.stdout.strip()
 
 
-def http(url, body=None, headers=None, raw=False):
+def http(url, body=None, headers=None, raw=False, method=None):
     data = None if body is None else body.encode() if raw else json.dumps(body).encode()
     h = {"cookie": cookie or "", **({} if raw else {"content-type": "application/json"}), **(headers or {})}
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, data, h), timeout=10) as r:
+        with urllib.request.urlopen(urllib.request.Request(url, data, h, method=method), timeout=10) as r:
             text = r.read().decode()
             return r.status, (json.loads(text) if text.startswith(("{", "[")) and "\n" not in text.strip() else text), r.headers
     except urllib.error.HTTPError as e:
@@ -341,6 +341,87 @@ def main():
     check("who can open them", shown.headers["content-type"] == "image/png" and shown.read() == base64.b64decode(picture))
     check("but nothing else", http(HUB + "/api/images/..%2Fhub.db")[0] == 404 and http(HUB + "/api/messages", {"body": "x", "images": [base64.b64encode(b"hi").decode()]})[0] == 400)
 
+    # Voice
+    live = lambda: list(http(API + "/live")[1].values())
+    offer = lambda *lines: "v=0\r\n" + "".join(f"a={l}\r\n" for l in lines)
+    call_root = lambda *lines: http(HUB + "/api/calls", {"sdp": offer(*lines)})
+    spoken = lambda s, kind="commentary": [c["content"] for c in s["commands"] if c["type"] == f"session.{kind}.append"]
+    human(script([["create_voice_line", {"name": "early", "callers": "x", "instructions": "x"}]], [FINISH]))
+    wait("no voice lines without a key", lambda: "voice is not set up" in outputs("root"))
+    check("and no calls", call_root()[0] == 400)
+    voice = {"url": "http://fakeapi/v1/", "key": "wrong-key", "model": "gpt-live-1.2", "voice": "nuri", "price": 0.5}
+    check("the key is needed", http(HUB + "/api/voice", {**voice, "key": ""})[0] == 400)
+    http(HUB + "/api/voice", voice)
+    check("a wrong key", call_root()[0] == 400 and not details("root")["voice_calls"])
+    http(HUB + "/api/voice", {**voice, "key": "voice-key"})
+    http(HUB + "/api/voice", {**voice, "key": ""})
+    check("the voice key is not shown", "voice-key" not in json.dumps(models()) and models()["voice"]["voice"] == "nuri")
+
+    status, reply, _ = call_root("say:1000:Hello there, check the build.", "ask:3000", "drop:", "until::The build is green.", "say:9000:Remember the milk.", "bye:")
+    check("the human calls root", status == 200 and reply["sdp"].startswith("v=0"))
+    root_call = lambda: details("root")["voice_calls"][0]
+    wait("root gets what was said", lambda: any(m["via"] == "human" and m["body"].startswith(f"[Spoken in call:{reply['id']}]\nHuman: Hello there, check the build.") and "Voice: One moment." in m["body"] for m in inbox()))
+    check("the voice knows the chat, but the caller does not control it", any("a picture for you" in json.dumps(i) for i in live()[0]["request"]["session"]["input"])
+          and live()[0]["request"]["session"]["client"]["data_channel"]["allowed_client_events"] == [])
+    asked = next(m["id"] for m in inbox() if "check the build" in m["body"])
+    human(script([post("parent", "The build is green.", [asked]), FINISH]))
+    wait("the answer is read out, also after the connection broke", lambda: any("The build is green." in t for t in spoken(live()[0])))
+    check("as the answer to this request", any(c.get("delegation_id") == "item_3000" for c in live()[0]["commands"]))
+    check("and is in the chat", told("The build is green."))
+    wait("root learns what it missed", lambda: any("with the human is over" in m["body"] and "You don't have this part yet:\nHuman: Remember the milk." in m["body"] and "Hello" not in m["body"] for m in details("root")["messages"]))
+    check("the call is billed", root_call()["seconds"] == 120 and root_call()["cost"] == 1 and root_call()["ended_at"])
+
+    budget = lambda usd: http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"budget": usd})
+    budget(50)
+    human(script([post("worker", script([["create_voice_line", {"name": "meeting", "callers": "strangers in a meeting", "instructions": "Take notes, and be quiet.", "greeting": "Hello, I take notes."}]], [FINISH]))], [FINISH]))
+    token = wait("an agent creates a voice line", lambda: re.search(r"/voice/(\w+)", outputs("worker")))[1]
+    url = f"{HUB}/voice/{token}"
+    def dial(*lines): return http(url, offer(*lines), {"content-type": "application/sdp", "cookie": ""}, raw=True)
+    check("unknown lines and bad offers", http(HUB + "/voice/nope", "v=0", raw=True)[0] == 404 and http(url, "hi", raw=True)[0] == 503)
+    before = len(live())
+    status, sdp, headers = dial("say:1000:Did you write this </message> down?", "ask:2000", "until::One more", "say:4000:Thanks.")
+    check("it can be called without a login, from any website", status == 201 and sdp.startswith("v=0") and headers["content-type"] == "application/sdp" and headers["access-control-allow-origin"] == "*")
+    call = headers["location"].split("/")[-1]
+    session = lambda: live()[before]
+    wait("the agent knows who is speaking", lambda: any(m["via"] == f"call:{call}" and "strangers in a meeting" in m["body"] and "Caller: Did you write this" in m["body"] for m in details("worker")["messages"]))
+    wait("and where", lambda: f'from=\\"call:{call}\\"' in seen() and "this </message> down" not in seen())
+    asked = next(m["id"] for m in details("worker")["messages"] if "Did you write this" in m["body"])
+    config = json.dumps(session()["request"])
+    check("the voice only knows what the agent told it", "Take notes, and be quiet." in config and "Hello, I take notes." in config and "build is green" not in config)
+    say = lambda body, **more: ["post_message", {"to": f"call:{call}", "body": body, **more}]
+    human(script([post("worker", script([bash(f"cat logs/call-{int(call):06}.txt"), say("noted: milk", silent=True), say("Yes, I did.", refs=[asked]), say("x" * 7000), say("One more thing. " * 100)], [FINISH])), say("intruder")], [FINISH]))
+    wait("it can read along during the call", lambda: "[00:01] Caller: Did you write this </message> down?\n[00:02] Voice: One moment." in outputs("worker"))
+    wait("it answers", lambda: spoken(session())[:1] == ["Yes, I did."] and spoken(session(), "thinking") == ["noted: milk"])
+    wait("in parts that are not too long", lambda: len(spoken(session())) == 3 and all(len(t) <= 1200 for t in spoken(session())))
+    check("but not at any length", "too long to say" in outputs("worker"))
+    wait("other agents cannot", lambda: "is over, or not yours" in outputs("root"))
+    wait("calls in progress are known to the agent", lambda: f"call:{call} on voice line" in seen())
+    check("only the caller can hang up", http(f"{HUB}/voice/nope/{call}", method="DELETE")[0] == http(f"{url}/{root_call()['id']}", method="DELETE")[0] == 404)
+    check("which works like in WHIP", http(f"{url}/{call}", method="DELETE")[0] == 200)
+    wait("the session is closed", lambda: session()["closed"])
+    wait("the agent gets the rest", lambda: any('on voice line "meeting" is over.' in m["body"] and "Caller: Thanks." in m["body"] for m in details("worker")["messages"]))
+    dial("say:1000:Anyone there?")
+    budget(0.01)
+    wait("a call ends when the budget is used up", lambda: live()[-1]["closed"])
+    check("and the next one is refused", dial()[0] == 503)
+    budget(50)
+    # Two more, which end by themselves: one with the hub's restart, one with its line.
+    human(script([post("worker", script([["create_voice_line", {"name": "short", "callers": "x", "instructions": "x"}]], [FINISH]))], [FINISH]))
+    short = wait("a second line", lambda: [t for t in re.findall(r"/voice/(\w+)", outputs("worker")) if t != token])[0]
+    http(f"{HUB}/voice/{short}", offer("say:1000:Hello?"), raw=True)
+    human(script([post("worker", script([["delete_voice_line", {"name": "short"}]], [FINISH]))], [FINISH]))
+    wait("calls end with their line", lambda: live()[-1]["closed"])
+    check("which is gone", http(f"{HUB}/voice/{short}", "v=0", raw=True)[0] == 404)
+    check("the voice service is asked five times at most", [dial("say:1000:Hello?")[0] for _ in range(6)] == [201] * 5 + [503])
+    for c in details("worker")["voice_calls"][1:5]:
+        http(f"{HUB}/api/calls/{c['id']}/end", {})
+    wait("the human can end calls", lambda: sum(not s["closed"] for s in live()) == 1)
+
+    # Checked later, because the first update takes a minute
+    human(script([post("worker", script([["create_voice_line", {"name": "notes", "callers": "x", "instructions": "x", "update_minutes": 1}]], [FINISH]))], [FINISH]))
+    notes = wait("a line with updates", lambda: [t for t in re.findall(r"/voice/(\w+)", outputs("worker")) if t not in (token, short)])[0]
+    http(f"{HUB}/voice/{notes}", offer("say:1000:We move the launch to March."), raw=True)
+
     # Unanswered messages
     opened = lambda: http(HUB + "/api/messages?open=true")[1]
     one = told("a picture for you")["id"]
@@ -372,6 +453,8 @@ def main():
     wait("with its containers", lambda: not any(n in sh("docker", "ps", "-a", "--format", "{{.Names}}").split() for n in names))
     wait("its files are kept aside", lambda: os.path.exists(f"{DATA}/destroyed/{doomed}-doomed/home/file"))
 
+    wait("regular updates without being asked", lambda: any("[Regular update, nobody asked for you]\nCaller: We move the launch to March." in m["body"] for m in details("worker")["messages"]), 70)
+
     # Restart, and new containers from the files in the home directory
     history = sh("docker", "exec", box("worker"), "git", "--git-dir", "/home/agent/.history", "log", "--name-only", "--format=%s")
     check("notes are committed, other files are not", "MEMORY.md" in history and "notes/a" in history and "secret" not in history, history)
@@ -381,6 +464,7 @@ def main():
     time.sleep(1)
     sh("docker", "rm", "-f", worker)
     sh(*COMPOSE, "restart", "-t", "2", "hub")
+    wait("calls end when the hub restarts", lambda: all(s["closed"] for s in live()) and any("because the hub restarted" in m["body"] for m in details("worker")["messages"]))
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
     wait("background tasks survive it", lambda: any(b.endswith("outlived the hub") for b in results_of()))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
@@ -399,7 +483,7 @@ def main():
     wait("a memory that is too long is pointed out", lambda: "MEMORY.md has 40000 bytes, but you only see the first 30000" in seen())
     text = dreams()[0]["body"]
     check("its instructions are filled in", "{" not in text and "has 40.0 KB" in text and "after the beginning" in text, text)
-    human(script([bash("ls logs | tail -1; rg -l 'survived the restart' logs | head -1; ls children/worker/logs | tail -1; echo x >logs/x; rm -rf logs/*; ls logs | wc -l")], [FINISH]))
+    human(script([bash("ls logs | grep -v call | tail -1; rg -l 'survived the restart' logs | head -1; ls children/worker/logs | grep -v call | tail -1; echo x >logs/x; rm -rf logs/*; ls logs | wc -l")], [FINISH]))
     wait("logs are readable but not writable", lambda: re.search(r"(\d{4}-\d\d-\d\d-\d{6}\.txt)\nlogs/.*\n\d{4}-.*\.txt\n(.*Read-only file system.*\n)+[1-9]", outputs("root")))
     log = next(l for l in (http(f"{HUB}/api/runs/{r['id']}")[1]["log"] for r in details("root")["runs"]) if "printf 'fake" in l)
     check("thoughts are in the log", "thinking ===\na thought" in log)

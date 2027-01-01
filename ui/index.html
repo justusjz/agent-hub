@@ -16,6 +16,12 @@
     <nav><a href="#">Chat<span id="count" class="count" hidden></span></a><a href="#agents">Agents</a><a href="#models">Models</a></nav>
     <a id="today" href="#agents" hidden></a>
   </div>
+  <div id="call" hidden>
+    <span class="dot running"></span>
+    <div class="who"><b id="call-state" role="status"></b><small id="call-text"></small></div>
+    <button type="button" id="mute" class="quiet" aria-pressed="false">Mute</button>
+    <button type="button" id="hang-up" class="danger">Hang up</button>
+  </div>
 </header>
 <a id="waiting" href="#open" hidden></a>
 <main id="main"></main>
@@ -27,6 +33,7 @@
     <button type="button" id="picture" class="quiet">Add image</button>
     <button type="button" id="secret" class="quiet">Add secret</button>
     <input type="file" id="files" accept="image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+    <button type="button" id="talk" class="quiet">Talk</button>
     <span class="hint">Ctrl + Enter sends</span>
     <button class="primary">Send</button>
   </div>

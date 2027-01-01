@@ -269,6 +269,99 @@ document.addEventListener('drop', e => {
   if (canAdd()) addPictures([...e.dataTransfer.files])
 })
 
+// --- talking to root ---
+
+// The sound goes directly to the voice service. The hub only connects the call.
+let call
+
+async function talk() {
+  if (call) return
+  if (!navigator.mediaDevices) throw new Error('The browser only allows the microphone on pages with HTTPS')
+  const mine = call = { pc: new RTCPeerConnection(), sound: new Audio(), since: 0, caller: '', voice: '' }
+  const over = () => call !== mine
+  const { pc, sound } = mine
+  toast('')
+  try {
+    mine.timer = setInterval(showCall, 1000)
+    showCall()
+    sound.autoplay = true
+    pc.ontrack = e => { sound.srcObject = new MediaStream([e.track]); sound.play().catch(() => toast('The browser does not play the sound', { bad: true })) }
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') { mine.since ||= Date.now(); showCall() }
+      if (pc.connectionState === 'failed') hangUp(mine, 'The connection was lost')
+    }
+    pc.createDataChannel('oai-events').onmessage = e => callEvent(mine, JSON.parse(e.data))
+    const mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+    if (over()) return mic.getTracks().forEach(t => t.stop())
+    mine.mic = mic
+    for (const track of mic.getAudioTracks()) pc.addTrack(track, mic)
+    await pc.setLocalDescription()
+    // All candidates must be in the offer, but one that takes long is not worth waiting for.
+    await new Promise(done => {
+      const check = () => { if (pc.iceGatheringState === 'complete') done() }
+      pc.onicegatheringstatechange = check
+      setTimeout(done, 3000)
+      check()
+    })
+    if (over()) return
+    const { id, sdp } = await api('/calls', { sdp: pc.localDescription.sdp })
+    mine.id = id
+    if (over()) return api(`/calls/${id}/end`, {})
+    await pc.setRemoteDescription({ type: 'answer', sdp })
+    // A phone that locks its screen would cut off the microphone.
+    mine.lock = await navigator.wakeLock?.request('screen').catch(() => null)
+    if (over()) mine.lock?.release()
+  } catch (e) {
+    if (over()) return
+    hangUp(mine)
+    throw e.name === 'NotAllowedError' ? new Error('The browser does not allow the microphone') : e.name === 'NotFoundError' ? new Error('No microphone was found') : e
+  }
+}
+
+/// Without an id, the call was never connected.
+function hangUp(c, reason) {
+  if (!c || call !== c) return
+  call = undefined
+  clearInterval(c.timer)
+  c.mic?.getTracks().forEach(t => t.stop())
+  c.pc.close()
+  c.sound.srcObject = null
+  c.lock?.release()
+  if (c.id) api(`/calls/${c.id}/end`, {}).catch(() => {}) // it notices by itself as well
+  if (reason) toast(reason)
+  showCall()
+}
+
+function callEvent(c, e) {
+  const who = { 'session.input_transcript.delta': 'caller', 'session.output_transcript.delta': 'voice' }[e.type]
+  if (who) {
+    // What somebody says after a pause replaces what they said before.
+    c[who] = (e.start_ms - c[who + 'End'] < 2000 ? c[who] : '') + e.delta
+    c[who + 'End'] = e.end_ms
+    c.last = who
+  } else if (e.type === 'session.delegation.created') {
+    followEnd = true // root's answer also appears in the chat
+  } else if (e.type === 'session.closed') return hangUp(c, 'The call is over')
+  showCall()
+}
+
+function showCall() {
+  $('call').hidden = !call
+  $('talk').disabled = !!call
+  document.body.classList.toggle('calling', !!call)
+  if (!call) return
+  const s = Math.floor((Date.now() - call.since) / 1000)
+  const muted = call.mic?.getAudioTracks().some(t => !t.enabled) || false
+  $('call-state').textContent = call.since ? `Talking to root · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}${muted ? ' · muted' : ''}` : 'Calling root …'
+  // The end of it, because that is what was just said.
+  $('call-text').textContent = call.last ? (call.last === 'caller' ? 'You: ' : '') + call[call.last].trim().replace(/^.*(?=.{90}$)/s, '… ') : ''
+  $('mute').textContent = muted ? 'Unmute' : 'Mute'
+  $('mute').ariaPressed = String(muted)
+}
+$('talk').onclick = () => talk().catch(e => { if (e.message !== 'Log in first') toast(e.message, { bad: true, seconds: 10 }) })
+$('hang-up').onclick = () => hangUp(call)
+$('mute').onclick = () => { call?.mic?.getAudioTracks().forEach(t => { t.enabled = !t.enabled }); showCall() }
+
 // --- agents ---
 
 const state = a => a.state === 'active' ? a.running ? 'running' : 'idle' : a.state
@@ -383,8 +476,28 @@ function editModel(provider, m, known) {
   }))
 }
 
+// Every voice speaks all languages, but sounds like a native speaker in one.
+const voices = {
+  English: 'marin cedar gleam meridian halo vesper pearl ripple willow stone aabha delta cinder beacon quartz', German: 'nuri juni flitz', Spanish: 'senda lino luciernaga destello calandria hornero compas',
+  French: 'brise sillage', Portuguese: 'bossa tempo', Arabic: 'yomna nader', Hindi: 'nira', Japanese: 'harema shida', Korean: 'noeul sandeul', Mandarin: 'bailin tanyang', Turkish: 'yaz orkun',
+}
+
+function editVoice(v) {
+  const key = input({ type: 'password', autocomplete: 'new-password', required: !v, autofocus: true, placeholder: v ? 'unchanged' : '' })
+  const offered = el('datalist', { id: 'voices' }, ...Object.entries(voices).flatMap(([language, names]) => names.split(' ').map(value => el('option', { value }, language))))
+  const voice = input({ value: v?.voice || 'marin', required: true })
+  voice.setAttribute('list', 'voices')
+  const model = input({ value: v?.model || 'gpt-live-1.2', required: true })
+  const price = input({ type: 'number', step: 'any', min: 0, required: true, value: v?.price ?? 0.05 })
+  const url = input({ value: v?.url || '', placeholder: 'https://api.openai.com' })
+  openForm('Voice', 'Calls use GPT-Live by OpenAI, which gets the sound, and the chat with root when you call. Agents keep their own models.', [
+    field('OpenAI API key', key), el('label', {}, 'Voice', voice, offered, el('span', { className: 'dim' }, 'For example nuri, juni or flitz for German. All of them speak every language.')),
+    div('pair', field('Model', model), field('USD per minute', price)), field('URL. Empty for OpenAI itself', url),
+  ], () => api('/voice', { key: key.value, voice: voice.value.trim(), model: model.value.trim(), price: +price.value, url: url.value.trim() }))
+}
+
 async function showModels() {
-  const { providers, models, usage, known } = await api('/models')
+  const { providers, models, usage, known, voice, voice_cost } = await api('/models')
   const change = (path, body) => () => act(() => api(path, body || {}))
   const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
   const row = (p, m) => {
@@ -414,6 +527,10 @@ async function showModels() {
         button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
       ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),
+    section('Voice', !voice && el('button', { className: 'quiet', onclick: () => editVoice() }, 'Set up'),
+      voice ? div('meta', el('span', {}, `${voice.model}, voice ${voice.voice}`), el('span', {}, `$${voice.price} per minute`), voice_cost > 0 && el('span', {}, `${usd(voice_cost)} in 7 days`),
+        button('Change', () => editVoice(voice)), button('Delete', remove('/voice/delete', 'the voice settings')))
+        : el('p', { className: 'dim' }, 'With an OpenAI API key, you can talk to root, and agents can create voice lines for calls with others.')),
   ]
 }
 
@@ -461,6 +578,9 @@ async function showAgent(id, agents) {
       })))) : el('p', { className: 'dim' }, 'None. The agent can use secrets but never sees them.')),
     d.tasks.length > 0 && section('Running commands', null, table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(clock(t.started_at)), cell(el('code', {}, t.command.slice(0, 200))))))),
     d.inboxes.length > 0 && section('Inboxes', null, table(['Name', 'For'], d.inboxes.map(i => el('tr', {}, cell(el('b', {}, i.name)), cell(i.description))))),
+    d.voice_lines.length > 0 && section('Voice lines', null, table(['Name', 'Callers', 'Updates'], d.voice_lines.map(l => el('tr', {}, cell(el('b', {}, l.name)), cell(l.callers), cell(l.update_minutes ? `every ${l.update_minutes} min` : 'when needed'))))),
+    d.voice_calls.length > 0 && section('Calls', null, table(['Started', 'With', 'Minutes', 'Cost', ''], d.voice_calls.map(c => el('tr', {}, cell(time(c.started_at)), cell(c.line || 'you'),
+      cell((c.seconds / 60).toFixed(1)), cell(usd(c.cost)), cell(!c.ended_at && button('Hang up', () => act(() => api(`/calls/${c.id}/end`, {})))))))),
     section('Runs', null, d.runs.length ? table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
       cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running')),
       cell(r.calls), cell(usd(r.cost))))) : el('p', { className: 'dim' }, 'It has not run yet.')),

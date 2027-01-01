@@ -37,7 +37,10 @@ nav a { padding: .35rem .8rem; border-radius: 99px; color: var(--dim); font-weig
 nav a:hover { text-decoration: none; background: var(--sunken); }
 nav a.here { background: var(--tint); color: var(--accent); }
 .count { margin-left: .4rem; padding: 0 .4rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .75rem; font-weight: 650; }
-#waiting { position: sticky; top: calc(var(--head) + .6rem); z-index: 1; align-self: center; height: 1.9rem; margin: .6rem 0 -1.6rem; padding: .25rem .9rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .85rem; font-weight: 600; box-shadow: var(--shadow); }
+#waiting { position: sticky; top: calc(var(--head) + var(--call, 0rem) + .6rem); z-index: 1; align-self: center; height: 1.9rem; margin: .6rem 0 -1.6rem; padding: .25rem .9rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .85rem; font-weight: 600; box-shadow: var(--shadow); }
+#call { max-width: 54rem; margin: auto; padding: .5rem 1rem; display: flex; align-items: center; gap: .75rem; border-top: 1px solid var(--line); }
+#call button { flex: none; }
+.calling { --call: 3.6rem; }
 #today { margin-left: auto; display: grid; gap: .25rem; font-size: .8rem; color: var(--dim); text-align: right; }
 #today:hover { text-decoration: none; }
 #today b { color: var(--text); }
@@ -62,7 +65,9 @@ button { font: inherit; cursor: pointer; border: 1px solid transparent; border-r
 .primary:hover { filter: brightness(1.08); }
 .quiet, .older { background: var(--card); border-color: var(--line); color: var(--text); }
 .quiet:hover, .older:hover { background: var(--sunken); }
-.quiet { padding: .25rem .75rem; font-size: .88rem; }
+.quiet, .danger { padding: .25rem .75rem; font-size: .88rem; }
+.danger { background: var(--warn); color: var(--card); }
+.quiet[aria-pressed=true] { background: var(--tint); color: var(--accent); }
 .older { align-self: center; border-radius: 99px; font-size: .88rem; }
 .link { background: none; padding: 0; border: 0; color: var(--accent); font-size: inherit; }
 .link:hover { text-decoration: underline; }

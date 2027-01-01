@@ -1,6 +1,9 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
-use crate::models::{Model, Price, Provider};
+use crate::{
+    models::{Model, Price, Provider},
+    voice::{Line, Settings},
+};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;
@@ -52,6 +55,8 @@ pub enum From {
     Task(i64),
     /// Someone who has the URL of this inbox. The sender is only known if it used `post_message`.
     Inbox { name: String, sender: Option<i64> },
+    /// A voice call.
+    Call(i64),
 }
 
 /// A command that is still running.
@@ -71,6 +76,20 @@ pub struct Inbox {
     pub agent_id: i64,
     pub name: String,
     pub description: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct VoiceCall {
+    pub id: i64,
+    pub agent_id: i64,
+    /// None: the human, from the web UI.
+    pub line: Option<String>,
+    #[serde(skip)]
+    pub session: String,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub seconds: i64,
+    pub cost: f64,
 }
 
 pub fn now() -> i64 {
@@ -139,6 +158,35 @@ fn model(r: &Row) -> rusqlite::Result<Model> {
 
 fn inbox(r: &Row) -> rusqlite::Result<Inbox> {
     Ok(Inbox { token: r.get(0)?, agent_id: r.get(1)?, name: r.get(2)?, description: r.get(3)? })
+}
+
+const LINE: &str = "token, agent_id, name, callers, instructions, greeting, update_minutes";
+
+fn line(r: &Row) -> rusqlite::Result<Line> {
+    Ok(Line {
+        token: r.get(0)?,
+        agent_id: r.get(1)?,
+        name: r.get(2)?,
+        callers: r.get(3)?,
+        instructions: r.get(4)?,
+        greeting: r.get(5)?,
+        update_minutes: r.get(6)?,
+    })
+}
+
+const CALL: &str = "id, agent_id, line, session, started_at, ended_at, seconds, cost";
+
+fn call(r: &Row) -> rusqlite::Result<VoiceCall> {
+    Ok(VoiceCall {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        line: r.get(2)?,
+        session: r.get(3)?,
+        started_at: r.get(4)?,
+        ended_at: r.get(5)?,
+        seconds: r.get(6)?,
+        cost: r.get(7)?,
+    })
 }
 
 /// Brings the database of an older version up to date. Inboxes used to be called webhooks.
@@ -264,6 +312,7 @@ impl Db {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(&format!("{TREE} DELETE FROM inboxes WHERE agent_id IN tree"), [id])?;
+        tx.execute(&format!("{TREE} DELETE FROM voice_lines WHERE agent_id IN tree"), [id])?;
         tx.execute(
             &format!("{TREE} UPDATE messages SET handled_at = ?2 WHERE handled_at IS NULL AND to_id IN tree"),
             [id, now()],
@@ -319,7 +368,10 @@ impl Db {
     // --- budgets ---
 
     pub fn spent_today(&self, id: i64) -> Result<f64> {
-        let sql = format!("{TREE} SELECT coalesce(sum(cost), 0.0) FROM calls WHERE agent_id IN tree AND at >= ?2");
+        let sql = format!(
+            "{TREE} SELECT (SELECT coalesce(sum(cost), 0.0) FROM calls WHERE agent_id IN tree AND at >= ?2)
+               + (SELECT coalesce(sum(cost), 0.0) FROM voice_calls WHERE agent_id IN tree AND started_at >= ?2)"
+        );
         Ok(self.query(&sql, [id, today()], |r| r.get(0))?[0])
     }
 
@@ -486,6 +538,7 @@ impl Db {
             From::Human => (None, Some("human".to_string())),
             From::Hub => (None, Some("hub".to_string())),
             From::Task(id) => (None, Some(format!("task:{id}"))),
+            From::Call(id) => (None, Some(format!("call:{id}"))),
             From::Inbox { name, sender } => (sender, Some(format!("inbox:{name}"))),
         };
         let db = self.0.lock().unwrap();
@@ -496,7 +549,7 @@ impl Db {
         Ok(db.last_insert_rowid())
     }
 
-    /// Records a message to an inbox on another hub. The caller delivers it.
+    /// Records a message to an inbox on another hub, or to a voice call. The caller delivers it.
     pub fn post_outside(&self, from: i64, url: &str, body: &str, refs: &[i64]) -> Result<i64> {
         let db = self.0.lock().unwrap();
         db.execute(
@@ -595,6 +648,90 @@ impl Db {
 
     pub fn inbox(&self, token: &str) -> Result<Option<Inbox>> {
         Ok(self.query("SELECT token, agent_id, name, description FROM inboxes WHERE token = ?1", [token], inbox)?.pop())
+    }
+
+    // --- voice ---
+
+    pub fn voice(&self) -> Result<Option<Settings>> {
+        let sql = "SELECT url, key, model, voice, price FROM voice";
+        let found = self.query(sql, [], |r| {
+            Ok(Settings { url: r.get(0)?, key: r.get(1)?, model: r.get(2)?, voice: r.get(3)?, price: r.get(4)? })
+        });
+        Ok(found?.pop())
+    }
+
+    /// An empty key keeps the old one.
+    pub fn save_voice(&self, s: &Settings) -> Result<()> {
+        self.exec(
+            "INSERT INTO voice (id, url, key, model, voice, price) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET url = ?1, key = CASE WHEN ?2 = '' THEN key ELSE ?2 END, model = ?3, voice = ?4, price = ?5",
+            params![s.url, s.key, s.model, s.voice, s.price],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_voice(&self) -> Result<()> {
+        self.exec("DELETE FROM voice", []).map(drop)
+    }
+
+    pub fn create_line(&self, l: &Line) -> Result<()> {
+        let created = self.exec(
+            "INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting, update_minutes)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND state != 'destroyed')",
+            params![l.token, l.agent_id, l.name, l.callers, l.instructions, l.greeting, l.update_minutes],
+        )?;
+        ensure!(created == 1, "the agent was destroyed");
+        Ok(())
+    }
+
+    pub fn delete_line(&self, agent: i64, name: &str) -> Result<bool> {
+        Ok(self.exec("DELETE FROM voice_lines WHERE agent_id = ?1 AND name = ?2", params![agent, name])? > 0)
+    }
+
+    pub fn lines(&self, agent: i64) -> Result<Vec<Line>> {
+        self.query(&format!("SELECT {LINE} FROM voice_lines WHERE agent_id = ?1 ORDER BY name"), [agent], line)
+    }
+
+    pub fn line(&self, token: &str) -> Result<Option<Line>> {
+        Ok(self.query(&format!("SELECT {LINE} FROM voice_lines WHERE token = ?1"), [token], line)?.pop())
+    }
+
+    pub fn create_voice_call(&self, agent: i64, line: Option<&str>) -> Result<i64> {
+        let db = self.0.lock().unwrap();
+        db.execute("INSERT INTO voice_calls (agent_id, line, started_at) VALUES (?1, ?2, ?3)", params![agent, line, now()])?;
+        Ok(db.last_insert_rowid())
+    }
+
+    pub fn delete_voice_call(&self, id: i64) -> Result<()> {
+        self.exec("DELETE FROM voice_calls WHERE id = ?1", [id]).map(drop)
+    }
+
+    pub fn set_voice_session(&self, id: i64, session: &str) -> Result<()> {
+        self.exec("UPDATE voice_calls SET session = ?2 WHERE id = ?1", params![id, session]).map(drop)
+    }
+
+    pub fn set_voice_cost(&self, id: i64, seconds: i64, cost: f64) -> Result<()> {
+        self.exec("UPDATE voice_calls SET seconds = ?2, cost = ?3 WHERE id = ?1", params![id, seconds, cost]).map(drop)
+    }
+
+    pub fn end_voice_call(&self, id: i64) -> Result<()> {
+        self.exec("UPDATE voice_calls SET ended_at = ?2 WHERE id = ?1", [id, now()]).map(drop)
+    }
+
+    /// The last calls of an agent, newest first.
+    pub fn voice_calls(&self, agent: i64) -> Result<Vec<VoiceCall>> {
+        self.query(&format!("SELECT {CALL} FROM voice_calls WHERE agent_id = ?1 ORDER BY id DESC LIMIT 20"), [agent], call)
+    }
+
+    /// Calls in progress, of all agents.
+    pub fn open_voice_calls(&self) -> Result<Vec<VoiceCall>> {
+        self.query(&format!("SELECT {CALL} FROM voice_calls WHERE ended_at IS NULL ORDER BY id"), [], call)
+    }
+
+    /// What all calls of the last 7 days cost.
+    pub fn voice_cost(&self) -> Result<f64> {
+        let sql = "SELECT coalesce(sum(cost), 0.0) FROM voice_calls WHERE started_at > ?1";
+        Ok(self.query(sql, [now() - 7 * 86400], |r| r.get(0))?[0])
     }
 
     // --- tasks ---
@@ -790,8 +927,11 @@ mod tests {
         assert!(db.over_budget(root).unwrap().is_none());
         assert!(db.claim_budget_notice(child).unwrap());
         assert!(!db.claim_budget_notice(child).unwrap());
+        let call = db.create_voice_call(child, None).unwrap();
+        db.set_voice_cost(call, 60, 0.5).unwrap();
+        assert_eq!(db.spent_today(root).unwrap(), 4.5); // talking counts as well
         db.destroy(child).unwrap();
-        assert_eq!(db.spent_today(root).unwrap(), 4.0); // destroying does not refund
+        assert_eq!(db.spent_today(root).unwrap(), 4.5); // destroying does not refund
     }
 
     #[test]

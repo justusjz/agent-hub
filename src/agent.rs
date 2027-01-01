@@ -7,7 +7,7 @@ use crate::{
     log::Log,
     models::{self, MAX_TOKENS, Model},
     notes::MEMORY_SHOWN,
-    secrets, tools,
+    secrets, tools, voice,
 };
 use anthropic::{
     ApiErrorKind, CallError,
@@ -190,6 +190,19 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
             s += &format!("{}: {}\n{}\n", i.name, i.description, tools::inbox_urls(hub, &i));
         }
         s += "</inboxes>\n";
+    }
+    let lines = db.lines(me.id)?;
+    if !lines.is_empty() {
+        s += "\n<voice-lines>\n";
+        for l in lines {
+            let every = l.update_minutes.map(|m| format!(" Updates every {m} minutes.")).unwrap_or_default();
+            s += &format!("{}: {}{every}\n{}\n", l.name, l.callers, voice::urls(hub, &l));
+        }
+        s += "</voice-lines>\n";
+    }
+    let calls = voice::running(hub, me.id)?;
+    if !calls.is_empty() {
+        s += &format!("\n<voice-calls>\n{calls}\n</voice-calls>\n");
     }
     let tasks = tools::running_tasks(hub, me.id)?;
     if !tasks.is_empty() {

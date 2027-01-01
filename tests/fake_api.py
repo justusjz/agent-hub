@@ -2,7 +2,7 @@
 a list of turns, each a list of [tool, input] or an object {"error": status}, {"stop": reason} or
 {"tokens": n, "do": [...]}. The number -1 stands for the message with the script, and @BIG@ for a
 long string."""
-import json, re, threading
+import base64, hashlib, json, re, socket, struct, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 requests, problems, lock = [], [], threading.Lock()
@@ -33,6 +33,80 @@ def fill(x, id):
     return id if x == -1 else x
 
 
+class Live:
+    """A stand-in for GPT-Live. What the caller "says" is in the SDP offer, one line for each event:
+    a=say:<ms>:<text>, a=ask:<ms> (the voice needs the agent), a=until::<text> (the hub wants that said),
+    a=drop: (the connection) and a=bye: (the caller hangs up)."""
+    sessions = {}
+
+    def __init__(self, request):
+        self.id, self.request, self.commands, self.answers = f"live_{len(Live.sessions) + 1}", request, [], 0
+        self.script = re.findall(r"^a=(say|ask|drop|bye|until):(\d*):?(.*?)\r?$", request["transport"]["sdp"], re.M)
+        self.sent, self.closed, self.n = [], False, 0
+        Live.sessions[self.id] = self
+
+    def event(self, type, **more):
+        self.n += 1
+        return {"type": type, "event_id": f"event_{self.n}", **more}
+
+    def follow(self, h):
+        """Plays the script over a WebSocket."""
+        key = base64.b64encode(hashlib.sha1((h.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        h.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: " + key + b"\r\n\r\n")
+        gone = threading.Event()
+
+        def send(e):
+            data = json.dumps(e).encode()
+            size = bytes([len(data)]) if len(data) < 126 else b"\x7e" + struct.pack(">H", len(data))
+            h.wfile.write(b"\x81" + size + data)
+
+        def receive():
+            try:
+                while head := h.rfile.read(2):
+                    size = head[1] & 127
+                    size = struct.unpack(">H", h.rfile.read(2))[0] if size == 126 else size
+                    mask, data = h.rfile.read(4), h.rfile.read(size)
+                    if head[0] & 15 != 1:
+                        break
+                    self.commands.append(json.loads(bytes(b ^ mask[i % 4] for i, b in enumerate(data))))
+            except OSError:
+                pass
+            gone.set()
+
+        threading.Thread(target=receive, daemon=True).start()
+        for e in self.sent[-3:]:
+            send(e) # like the real one, it repeats the last events
+        h.close_connection = True
+        while not gone.is_set():
+            out = []
+            if any(c["type"] == "session.close" for c in self.commands):
+                out = [self.event("session.closed", reason="close_requested", usage={"seconds": 90})]
+            elif self.script:
+                kind, at, text = self.script[0]
+                if kind == "until" and not any(c["type"] == "session.commentary.append" and text in c["content"] for c in self.commands):
+                    time.sleep(0.1)
+                    continue
+                self.script.pop(0)
+                if kind == "say":
+                    for i, word in enumerate(re.findall(r"\s*\S+", text)):
+                        out.append(self.event("session.input_transcript.delta", delta=word, start_ms=int(at) + i * 100, end_ms=int(at) + i * 100 + 100))
+                elif kind == "ask":
+                    out = [self.event("session.delegation.created", offset_ms=int(at), delegation={"id": f"item_{at}", "type": "delegation", "target": "client"}),
+                           self.event("session.output_transcript.delta", delta="One moment.", start_ms=int(at) + 50, end_ms=int(at) + 500),
+                           self.event("session.usage.updated", usage={"seconds": 60})]
+                elif kind == "drop":
+                    return
+                elif kind == "bye":
+                    out = [self.event("session.closed", reason="remote_hangup", usage={"seconds": 120})]
+            for e in out:
+                send(e)
+                self.sent.append(e)
+                if e["type"] == "session.closed":
+                    self.closed = True
+                    return
+            time.sleep(0.1)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 
@@ -45,6 +119,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path == "/live":
+            return self.reply(200, {s.id: {"request": s.request, "commands": s.commands, "closed": s.closed} for s in Live.sessions.values()})
+        if found := re.fullmatch("/v1/live/sessions/(.+)/attach", self.path):
+            if self.headers["authorization"] != "Bearer voice-key" or found[1] not in Live.sessions:
+                return self.reply(401, {})
+            try:
+                return Live.sessions[found[1]].follow(self)
+            finally:
+                self.connection.shutdown(socket.SHUT_RDWR) # the other thread may still be reading
         if self.path.startswith("/v1/models"):
             if (self.headers["authorization"], self.headers["x-api-key"]) != ("Bearer second-key", "second-key"):
                 return self.reply(401, {})
@@ -54,6 +137,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         r = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.path == "/v1/live/sessions":
+            if self.headers["authorization"] != "Bearer voice-key":
+                return self.reply(401, {"error": {"message": "Incorrect API key"}})
+            return self.reply(201, {"session": {"id": Live(r).id}, "transport": {"type": "webrtc", "sdp": "v=0\r\nanswer\r\n"}})
         with lock:
             check(r)
             used = (self.headers["authorization"], self.headers["x-api-key"], r["model"])

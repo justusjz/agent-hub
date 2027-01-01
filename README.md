@@ -22,14 +22,17 @@ schedules or servers, is code the agents write themselves.
   them and pass the URLs around freely. That is how programs, cron jobs and outside services wake an
   agent, and how agents that are far apart in the tree talk directly.
 
+- **A voice line** is a URL for calls over WebRTC. Agents create them, like inboxes, for whoever should be able
+  to talk to them.
+
 The tree decides who is responsible: who creates, instructs, pays for and destroys an agent. Inboxes
 only carry requests and information. Messages between parent and child don't need one, and nobody else
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have thirteen tools: `bash`, `wait`, `view_image`, `create_agent`, `configure_agent`,
+containers through the Docker socket. Agents have fifteen tools: `bash`, `wait`, `view_image`, `create_agent`, `configure_agent`,
 `destroy_agent`, `share_secret`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
-`create_inbox` and `delete_inbox`.
+`create_inbox`, `delete_inbox`, `create_voice_line` and `delete_voice_line`.
 
 ## Install
 
@@ -54,6 +57,24 @@ Models must support tools and images. *Test* sends a small request like those of
 effort to "don't send". The share of cached input shows whether prompt caching works. Without it, long runs
 are several times as expensive. API keys are stored in `hub.db`. Claude Opus 5.6 requires 30-day data
 retention in your Anthropic organization.
+
+## Voice
+
+Set up *Voice* on the page *Models* with an OpenAI API key. Then *Talk* next to the message box calls root.
+
+[GPT-Live](https://developers.openai.com/api/docs/guides/live) listens and speaks, and the sound goes directly
+between it and your browser. It is only the voice: when it needs root, the hub posts what was said as a message
+from you, and everything root posts to you is read out. It is all in the chat as well. At the start of a call
+with root, OpenAI gets the last messages of the chat and the list of agents. It gets nothing of that on other
+voice lines, only what the agent wrote for it.
+
+With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,
+for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The agent
+notes who gets it and how far to trust them, and can get what was said every few minutes, for example to take notes.
+During a call, the transcript is in its `~/logs`.
+
+A call costs $0.05 per minute, also during silence, and counts towards the agent's budget. It ends after 10 minutes
+without a word, or when the budget is used up. There can be 5 calls at the same time.
 
 ## Secrets
 
@@ -87,9 +108,9 @@ They are calculated from list prices. Also set a spend limit in the Anthropic Co
 ## Files
 
 ```
-$DATA_DIR/hub.db                            agents, messages, costs, API keys of models
+$DATA_DIR/hub.db                            agents, messages, costs, API keys of models and voice
 $DATA_DIR/agents/root/home                  root's home directory
-$DATA_DIR/agents/root/logs                  one text file for each run
+$DATA_DIR/agents/root/logs                  one text file for each run and each call
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
 ```
@@ -108,6 +129,7 @@ What agents build on other machines is not part of this. They have to copy what 
 - Agents have full internet access, and can reach each other's network ports and the machine itself.
   Use a machine without cloud permissions attached to it.
 - Everything an agent reads can try to manipulate it. Only give it credentials whose misuse you can live with.
+- Whoever has the URL of a voice line can talk to its agent and spend its budget. Nobody checks who is speaking.
 - Disk limits (10 GB per agent) are checked every minute, and the machine's free space every 5 seconds.
   That stops accidents, not an agent that fills the disk on purpose.
 
@@ -126,6 +148,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/docker.rs` | Containers |
 | `src/task.rs`, `src/task.sh` | Commands of agents, which move to the background after 5 seconds |
 | `src/models.rs` | Providers, models and how requests to them look |
+| `src/voice.rs`, `src/voice.md` | Calls, and what the voice is told |
 | `src/log.rs` | Log files |
 | `src/secrets.rs` | Storing secrets and hiding them from the model |
 | `src/images.rs` | Showing images to agents |

@@ -12,6 +12,7 @@ mod notes;
 mod secrets;
 mod task;
 mod tools;
+mod voice;
 mod web;
 
 use agent::Outcome;
@@ -59,6 +60,8 @@ pub struct Hub {
     /// Bytes used by each agent when last measured.
     disk: Mutex<HashMap<i64, u64>>,
     docker_lock: tokio::sync::Mutex<()>,
+    /// Voice calls in progress, by number.
+    calls: Mutex<HashMap<i64, voice::Call>>,
     /// Ids of providers that don't work at the moment. 0: no model is enabled.
     api_down: Mutex<HashSet<i64>>,
 }
@@ -82,6 +85,7 @@ async fn main() -> Result<()> {
         running: Default::default(),
         disk: Default::default(),
         docker_lock: Default::default(),
+        calls: Default::default(),
         api_down: Default::default(),
         cfg,
     });
@@ -102,6 +106,7 @@ async fn main() -> Result<()> {
     for t in hub.db.tasks(None)? {
         tokio::spawn(task::watch(hub.clone(), t));
     }
+    tokio::spawn(voice::end_old(hub.clone(), hub.db.open_voice_calls()?));
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
     tokio::spawn(hub.clone().copy_database());
@@ -127,6 +132,9 @@ impl Hub {
             (From::Agent(id), Some(to)) => self.db.agent(to)?.parent_id == Some(*id),
             _ => false,
         };
+        if to.is_none() {
+            voice::read_out(self, &from, body, refs, images.len());
+        }
         let id = self.db.post(from, to, body, refs, images)?;
         match to {
             Some(to) => {
