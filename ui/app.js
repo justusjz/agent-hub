@@ -1,5 +1,5 @@
 'use strict'
-// Views: #  #m<message>  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
+// Views: #  #m<message>  #open  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
 
 const $ = id => document.getElementById(id)
 const main = $('main')
@@ -55,7 +55,7 @@ async function act(f) {
 }
 
 function login(failed) {
-  $('composer').hidden = $('today').hidden = true
+  $('composer').hidden = $('today').hidden = $('waiting').hidden = true
   document.body.classList.add('out')
   if (main.querySelector('.login') && !failed) return
   const password = el('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password', ariaLabel: 'Password' })
@@ -153,7 +153,7 @@ function message(m, names) {
       link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, names ? time(m.created_at) : clock(m.created_at)),
       mine && !names && el('span', {}, open ? 'not finished yet' : '✓ finished'),
       !names && !mine && el('span', { className: 'actions' },
-        waiting && button('Done', () => act(() => api(`/messages/${m.id}/done`, {}))),
+        waiting && button('Done', () => act(() => done(m.id))),
         button('Reply', () => { replyTo.add(m.id); showRefs(); $('body').focus() }))))
 }
 
@@ -176,6 +176,26 @@ async function showMessages(target, agents) {
   return [...out, working]
 }
 
+async function done(id) {
+  await api(`/messages/${id}/done`, {})
+  if (messages.has(id)) messages.get(id).handled_at = 1 // it may be too old to be loaded again
+}
+
+/// Oldest first, because those have been waiting for the longest time.
+function showOpen(open) {
+  const [mine, theirs] = [open.filter(m => m.via === 'human'), open.filter(m => m.via !== 'human')]
+  return [
+    div('head', el('h1', {}, 'Unanswered'), el('span', { className: 'dim' }, 'A reply or Done removes a message from this list.'),
+      theirs.length > 1 && button('Mark all as done', () => {
+        if (confirm(`Mark ${theirs.length} messages as done?`)) act(async () => { for (const m of theirs) await done(m.id) })
+      }, 'quiet')),
+    !theirs.length && el('p', { className: 'dim' }, 'Nothing is waiting for you.'),
+    ...theirs.map(m => message(m)),
+    mine.length > 0 && el('h2', { className: 'apart' }, 'Not finished by root yet'),
+    ...mine.map(m => message(m)),
+  ]
+}
+
 async function older() {
   const page = await api('/messages?before=' + Math.min(...messages.keys()))
   for (const m of page) messages.set(m.id, m)
@@ -195,10 +215,16 @@ $('composer').onsubmit = e => {
     grow()
     replyTo.clear()
     showRefs()
-    followEnd = true
+    if (location.hash === '#open') toast('Sent')
+    else followEnd = true
   })
 }
-const grow = () => { const b = $('body'); b.style.height = 'auto'; b.style.height = b.scrollHeight + 2 + 'px' }
+function grow() {
+  const [b, y, atEnd] = [$('body'), scrollY, isAtEnd()]
+  b.style.height = 'auto'
+  b.style.height = b.scrollHeight + 2 + 'px'
+  scrollTo(0, atEnd ? document.body.scrollHeight : y) // measuring the height can move the page
+}
 $('body').oninput = grow
 $('body').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('composer').requestSubmit() }
 
@@ -479,6 +505,8 @@ let turn = 0
 let offline = false
 let ready = false    // whether we know that there is a model
 
+const isAtEnd = () => innerHeight + scrollY >= document.body.scrollHeight - 40
+
 async function show(force) {
   const mine = ++turn
   if (!ready) {
@@ -486,20 +514,27 @@ async function show(force) {
     try { if (!(await api('/models')).models.length) location.hash = '#models' } catch { ready = false }
   }
   const [, kind, id, file] = location.hash.match(/^#([a-z]*)(\d*)(?:\/(.+))?$/) || [, '', '']
-  const isMessages = kind === '' || kind === 'm'
-  const agents = await api('/agents')
+  const isChat = kind === '' || kind === 'm'
+  const isMessages = isChat || kind === 'open'
+  const [agents, open] = await Promise.all([api('/agents'), api('/messages?open=true')])
+  open.reverse()
   const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
-    : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
+    : kind === 'open' ? showOpen(open) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
   if (mine !== turn) return // the user has moved on
   if (offline) { offline = false; toast('Connected again') }
   $('composer').hidden = !isMessages
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isMessages ? '' : kind === 'models' ? '#models' : '#agents')))
+  const waiting = open.filter(m => m.via !== 'human').length
+  $('count').hidden = !waiting
+  $('count').textContent = waiting
+  $('waiting').hidden = !waiting || !isChat
+  $('waiting').textContent = waiting + ' unanswered'
   const root = agents.find(a => a.parent_id === null)
   $('today').hidden = !root
   if (root) $('today').replaceChildren(el('span', {}, el('b', {}, usd(root.spent)), ' today'), meter(root.spent, root.budget))
   const next = el('main', {}, ...view.filter(Boolean))
   if (!force && next.innerHTML === shown) return
-  const atEnd = innerHeight + scrollY >= document.body.scrollHeight - 40
+  const atEnd = isAtEnd()
   shown = next.innerHTML
   // Parts that did not change stay, which keeps selected text and scroll positions. Not on pages
   // whose buttons hold data that may have changed.
@@ -509,7 +544,7 @@ async function show(force) {
     const m = $('m' + id)
     m?.classList.add('target')
     if (force === 'moved') m?.scrollIntoView({ block: 'center' })
-  } else if (isMessages && (followEnd || atEnd)) scrollTo(0, document.body.scrollHeight)
+  } else if (isChat && (followEnd || atEnd)) scrollTo(0, document.body.scrollHeight)
   else if (force === 'moved') scrollTo(0, 0)
   followEnd = false
 }

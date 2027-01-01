@@ -122,10 +122,13 @@ async fn auth(State(hub): S, headers: HeaderMap, request: Request, next: Next) -
 #[derive(Deserialize)]
 struct Page {
     before: Option<i64>,
+    /// Only unfinished messages.
+    #[serde(default)]
+    open: bool,
 }
 
 async fn messages(State(hub): S, Query(page): Query<Page>) -> Reply {
-    Ok(Json(json!(hub.db.human_messages(page.before.unwrap_or(i64::MAX), 100)?)))
+    Ok(Json(json!(hub.db.human_messages(page.before.unwrap_or(i64::MAX), 100, page.open)?)))
 }
 
 #[derive(Deserialize)]

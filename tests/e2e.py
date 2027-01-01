@@ -341,6 +341,13 @@ def main():
     check("who can open them", shown.headers["content-type"] == "image/png" and shown.read() == base64.b64decode(picture))
     check("but nothing else", http(HUB + "/api/images/..%2Fhub.db")[0] == 404 and http(HUB + "/api/messages", {"body": "x", "images": [base64.b64encode(b"hi").decode()]})[0] == 400)
 
+    # Unanswered messages
+    opened = lambda: http(HUB + "/api/messages?open=true")[1]
+    one = told("a picture for you")["id"]
+    check("unanswered messages", one in [m["id"] for m in opened()] and all(m["handled_at"] is None for m in opened()))
+    http(f"{HUB}/api/messages/{one}/done", {})
+    check("without those that are done", one not in [m["id"] for m in opened()] and told("a picture for you"))
+
     # Only what an agent posts is sent. The scripted model always ends with the text "ok".
     human(script([post("parent", "posted answer"), FINISH]))
     wait("an answer arrives", lambda: told("posted answer") and outcomes("root")[0] == "done")

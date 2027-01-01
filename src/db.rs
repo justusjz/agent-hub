@@ -553,12 +553,13 @@ impl Db {
         self.query(&sql, params![agent, text, serde_json::to_string(ids)?, limit], message)
     }
 
-    /// The conversation between the human and the root agent, newest first.
-    pub fn human_messages(&self, before: i64, limit: i64) -> Result<Vec<Message>> {
+    /// The conversation between the human and the root agent, newest first. Or only what is unfinished in it.
+    pub fn human_messages(&self, before: i64, limit: i64, open: bool) -> Result<Vec<Message>> {
         let sql = format!(
-            "SELECT {MESSAGE} FROM messages WHERE ((to_id IS NULL AND to_url IS NULL) OR via = 'human') AND id < ?1 ORDER BY id DESC LIMIT ?2"
+            "SELECT {MESSAGE} FROM messages WHERE ((to_id IS NULL AND to_url IS NULL) OR via = 'human') AND id < ?1
+             AND (handled_at IS NULL OR NOT ?3) ORDER BY id DESC LIMIT ?2"
         );
-        self.query(&sql, [before, limit], message)
+        self.query(&sql, params![before, limit, open], message)
     }
 
     /// Messages to the outside that ntfy or the parent hub has not accepted yet.
@@ -836,7 +837,7 @@ mod tests {
         let (db, root, child, _) = db();
         let id = db.post_outside(child, "https://other/inbox/x", "hi", &[]).unwrap();
         assert!(db.outbox().unwrap().is_empty()); // not for the human
-        assert!(db.human_messages(i64::MAX, 10).unwrap().is_empty());
+        assert!(db.human_messages(i64::MAX, 10, false).unwrap().is_empty());
         assert_eq!(db.search(child, "", &[id], 1).unwrap().len(), 1);
         assert!(db.search(root, "", &[id], 1).unwrap().is_empty());
     }
