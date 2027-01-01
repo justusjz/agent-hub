@@ -1,5 +1,6 @@
 //! All state except the agents' files. Plain SQL behind one lock.
 
+use crate::models::{Model, Price, Provider};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Row, params};
 use serde::Serialize;
@@ -16,6 +17,8 @@ pub struct Agent {
     pub budget: f64,
     pub disk_limit: f64,
     pub disk_mark: i64,
+    /// None: the default model.
+    pub model_id: Option<i64>,
     pub state: String,
     pub failures: i64,
 }
@@ -72,7 +75,7 @@ pub fn today() -> i64 {
     now() / 86400 * 86400
 }
 
-const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark";
+const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id";
 const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
@@ -89,6 +92,7 @@ fn agent(r: &Row) -> rusqlite::Result<Agent> {
         failures: r.get(6)?,
         disk_limit: r.get(7)?,
         disk_mark: r.get(8)?,
+        model_id: r.get(9)?,
     })
 }
 
@@ -103,6 +107,23 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         created_at: r.get(6)?,
         handled_at: r.get(7)?,
         to_url: r.get(8)?,
+    })
+}
+
+const MODEL: &str = "id, provider_id, name, api_name, description, input, cache_read, cache_write, output, effort, context_limit, enabled, is_default";
+
+fn model(r: &Row) -> rusqlite::Result<Model> {
+    Ok(Model {
+        id: r.get(0)?,
+        provider_id: r.get(1)?,
+        name: r.get(2)?,
+        api_name: r.get(3)?,
+        description: r.get(4)?,
+        price: Price { input: r.get(5)?, cache_read: r.get(6)?, cache_write: r.get(7)?, output: r.get(8)? },
+        effort: r.get(9)?,
+        context_limit: r.get(10)?,
+        enabled: r.get(11)?,
+        is_default: r.get(12)?,
     })
 }
 
@@ -124,6 +145,11 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "dreamed")? {
         db.execute_batch("ALTER TABLE agents ADD COLUMN dreamed INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "model_id")? {
+        db.execute_batch(
+            "BEGIN; ALTER TABLE agents ADD COLUMN model_id INTEGER; ALTER TABLE calls ADD COLUMN model_id INTEGER; COMMIT;",
+        )?;
     }
     Ok(())
 }
@@ -307,6 +333,115 @@ impl Db {
             [id, now()],
         )?;
         Ok(())
+    }
+
+    // --- models ---
+
+    pub fn providers(&self) -> Result<Vec<Provider>> {
+        self.query("SELECT id, name, url, key, enabled FROM providers ORDER BY id", [], |r| {
+            Ok(Provider { id: r.get(0)?, name: r.get(1)?, url: r.get(2)?, key: r.get(3)?, enabled: r.get(4)? })
+        })
+    }
+
+    pub fn provider(&self, id: i64) -> Result<Provider> {
+        self.providers()?.into_iter().find(|p| p.id == id).with_context(|| format!("no provider with id {id}"))
+    }
+
+    pub fn models(&self) -> Result<Vec<Model>> {
+        self.query(&format!("SELECT {MODEL} FROM models ORDER BY id"), [], model)
+    }
+
+    pub fn model(&self, id: i64) -> Result<Model> {
+        self.models()?.into_iter().find(|m| m.id == id).with_context(|| format!("no model with id {id}"))
+    }
+
+    /// Creates it if its id is 0. An empty key keeps the old one.
+    pub fn save_provider(&self, p: &Provider) -> Result<i64> {
+        self.change_models(|db| {
+            if p.id == 0 {
+                db.execute(
+                    "INSERT INTO providers (name, url, key, enabled) VALUES (?1, ?2, ?3, ?4)",
+                    params![p.name, p.url, p.key, p.enabled],
+                )?;
+                return Ok(db.last_insert_rowid());
+            }
+            db.execute(
+                "UPDATE providers SET name = ?2, url = ?3, key = CASE WHEN ?4 = '' THEN key ELSE ?4 END, enabled = ?5 WHERE id = ?1",
+                params![p.id, p.name, p.url, p.key, p.enabled],
+            )?;
+            Ok(p.id)
+        })
+    }
+
+    /// Creates it if its id is 0. The first model becomes the default one.
+    pub fn save_model(&self, m: &Model) -> Result<i64> {
+        self.change_models(|db| {
+            let p = m.price;
+            let id = (m.id != 0).then_some(m.id);
+            db.execute(
+                "INSERT INTO models (id, provider_id, name, api_name, description, input, cache_read, cache_write, output, effort,
+                   context_limit, enabled, is_default)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NOT EXISTS (SELECT 1 FROM models))
+                 ON CONFLICT (id) DO UPDATE SET name = ?3, api_name = ?4, description = ?5, input = ?6, cache_read = ?7,
+                   cache_write = ?8, output = ?9, effort = ?10, context_limit = ?11, enabled = ?12",
+                params![
+                    id, m.provider_id, m.name, m.api_name, m.description, p.input, p.cache_read, p.cache_write, p.output,
+                    m.effort, m.context_limit, m.enabled
+                ],
+            )?;
+            Ok(id.unwrap_or_else(|| db.last_insert_rowid()))
+        })
+    }
+
+    pub fn set_default_model(&self, id: i64) -> Result<()> {
+        self.change_models(|db| Ok(db.execute("UPDATE models SET is_default = (id = ?1)", [id]).map(drop)?))
+    }
+
+    /// Agents that used it continue with the default model.
+    pub fn delete_model(&self, id: i64) -> Result<()> {
+        self.change_models(|db| Ok(db.execute("DELETE FROM models WHERE id = ?1", [id]).map(drop)?))
+    }
+
+    pub fn delete_provider(&self, id: i64) -> Result<()> {
+        self.change_models(|db| {
+            db.execute("DELETE FROM models WHERE provider_id = ?1", [id])?;
+            Ok(db.execute("DELETE FROM providers WHERE id = ?1", [id]).map(drop)?)
+        })
+    }
+
+    /// Makes a change unless it would leave agents without a model.
+    fn change_models<T>(&self, change: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let count = |tx: &Connection, sql: &str| tx.query_row(sql, [], |r| r.get::<_, i64>(0));
+        let usable = "SELECT count(*) FROM models m JOIN providers p ON p.id = provider_id
+                      WHERE is_default AND m.enabled AND p.enabled";
+        let result = change(&tx)?;
+        if count(&tx, "SELECT count(*) FROM models")? > 0 {
+            ensure!(count(&tx, usable)? == 1, "the default model must stay enabled, so make another one the default first");
+        }
+        // Whoever was waiting because of a problem with its model can try again now.
+        tx.execute("UPDATE agents SET retry_at = ?1 WHERE retry_at IS NOT NULL AND state = 'active'", [now()])?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub fn set_model(&self, agent: i64, model: Option<i64>) -> Result<()> {
+        self.exec(
+            "UPDATE agents SET model_id = ?2, retry_at = CASE WHEN retry_at IS NOT NULL THEN ?3 END WHERE id = ?1",
+            params![agent, model, now()],
+        )?;
+        Ok(())
+    }
+
+    /// For each model id, over the last 7 days: calls, cost, and the share of the input that came from the cache.
+    pub fn model_usage(&self) -> Result<Vec<(i64, i64, f64, f64)>> {
+        self.query(
+            "SELECT model_id, count(*), sum(cost), 1.0 * sum(cache_read) / max(1, sum(input + cache_read + cache_write))
+             FROM calls WHERE at > ?1 AND model_id IS NOT NULL GROUP BY model_id",
+            [now() - 7 * 86400],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
     }
 
     // --- disk ---
@@ -524,12 +659,12 @@ impl Db {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn call(&self, run: i64, agent: i64, model: &str, tokens: [i64; 4], cost: f64) -> Result<()> {
+    pub fn call(&self, run: i64, agent: i64, model: (&str, i64), tokens: [i64; 4], cost: f64) -> Result<()> {
         let [input, cache_read, cache_write, output] = tokens;
         self.exec(
-            "INSERT INTO calls (run_id, agent_id, at, model, input, cache_read, cache_write, output, cost)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![run, agent, now(), model, input, cache_read, cache_write, output, cost],
+            "INSERT INTO calls (run_id, agent_id, at, model, model_id, input, cache_read, cache_write, output, cost)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![run, agent, now(), model.0, model.1, input, cache_read, cache_write, output, cost],
         )?;
         Ok(())
     }
@@ -624,7 +759,7 @@ mod tests {
     fn spending_counts_for_all_ancestors() {
         let (db, root, child, grandchild) = db();
         let run = db.begin_run(grandchild).unwrap();
-        db.call(run, grandchild, "m", [0; 4], 4.0).unwrap();
+        db.call(run, grandchild, ("m", 1), [0; 4], 4.0).unwrap();
         assert_eq!(db.spent_today(root).unwrap(), 4.0);
         assert!(db.over_budget(grandchild).unwrap().is_none());
         db.set_budget(child, 3.0).unwrap();
@@ -692,7 +827,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -729,5 +864,35 @@ mod tests {
         assert_eq!(db.open_count(child).unwrap(), 1);
         db.destroy(root).unwrap();
         assert!(db.tasks(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn there_is_always_a_default_model() {
+        let (db, root, ..) = db();
+        let provider = Provider { id: 0, name: "p".into(), url: String::new(), key: "k".into(), enabled: true };
+        let p = db.save_provider(&provider).unwrap();
+        let price = Price { input: 1.0, cache_read: 1.0, cache_write: 1.0, output: 1.0 };
+        let model = |id, name: &str, enabled| Model {
+            id, provider_id: p, name: name.into(), api_name: name.into(), description: String::new(), price,
+            effort: String::new(), context_limit: 50_000, enabled, is_default: false,
+        };
+        let a = db.save_model(&model(0, "a", true)).unwrap();
+        let b = db.save_model(&model(0, "b", false)).unwrap();
+        assert!(db.model(a).unwrap().is_default && !db.model(b).unwrap().is_default);
+        assert!(db.save_model(&model(0, "a", true)).is_err()); // the name is taken
+        assert!(db.set_default_model(b).is_err()); // not enabled
+        assert!(db.save_model(&model(a, "a", false)).is_err() && db.delete_model(a).is_err());
+        assert!(db.save_provider(&Provider { id: p, enabled: false, ..provider.clone() }).is_err());
+        assert!(db.model(a).unwrap().enabled && db.provider(p).unwrap().enabled);
+        db.save_model(&model(b, "c", true)).unwrap();
+        db.set_default_model(b).unwrap();
+        db.delete_model(a).unwrap();
+        assert_eq!(db.models().unwrap().iter().map(|m| (&*m.name, m.is_default)).collect::<Vec<_>>(), [("c", true)]);
+        db.save_provider(&Provider { id: p, name: "q".into(), key: String::new(), ..provider }).unwrap();
+        assert_eq!(db.provider(p).unwrap().key, "k");
+        db.retry(root, now() + 300, 0).unwrap();
+        db.delete_provider(p).unwrap();
+        assert!(db.models().unwrap().is_empty());
+        assert_eq!(runnable(&db), [root]);
     }
 }

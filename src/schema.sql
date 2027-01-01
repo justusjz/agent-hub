@@ -1,3 +1,27 @@
+CREATE TABLE IF NOT EXISTS providers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  url TEXT NOT NULL,                            -- empty: Anthropic itself
+  key TEXT NOT NULL,
+  enabled INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS models (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id INTEGER NOT NULL REFERENCES providers(id),
+  name TEXT NOT NULL UNIQUE,                    -- for agents
+  api_name TEXT NOT NULL,                       -- for the provider
+  description TEXT NOT NULL,
+  input REAL NOT NULL,                          -- prices in USD per million tokens
+  cache_read REAL NOT NULL,
+  cache_write REAL NOT NULL,
+  output REAL NOT NULL,
+  effort TEXT NOT NULL,                         -- empty: don't send any
+  context_limit INTEGER NOT NULL,               -- tokens
+  enabled INTEGER NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS agents (
   id INTEGER PRIMARY KEY,
   parent_id INTEGER REFERENCES agents(id),      -- NULL: the root agent
@@ -11,6 +35,7 @@ CREATE TABLE IF NOT EXISTS agents (
   retry_at INTEGER,                             -- wake at this time even without new messages
   budget_notice INTEGER NOT NULL DEFAULT 0,     -- start of the day of the last budget notice
   dreamed INTEGER NOT NULL DEFAULT 0,           -- the last run before the last dream
+  model_id INTEGER,                             -- NULL or not enabled: the default model
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS agent_names ON agents(parent_id, name) WHERE state != 'destroyed';
@@ -59,7 +84,8 @@ CREATE TABLE IF NOT EXISTS calls (              -- one row per model call, for b
   run_id INTEGER NOT NULL REFERENCES runs(id),
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   at INTEGER NOT NULL,
-  model TEXT NOT NULL,
+  model TEXT NOT NULL,                          -- as the API reported it
+  model_id INTEGER,
   input INTEGER NOT NULL,
   cache_read INTEGER NOT NULL,
   cache_write INTEGER NOT NULL,

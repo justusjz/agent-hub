@@ -130,36 +130,121 @@ const limit = (id, name, question, old) => el('button', { onclick: () => {
   if (value > 0) act(() => api(`/agents/${id}/limits`, { [name]: value }))
 } }, `Change ${name} limit`)
 
-// A dialog, because the page behind it is redrawn all the time.
-async function addSecret(id) {
-  const agents = new Map((await api('/agents')).map(a => [a.id, a]))
-  const path = a => a.parent_id === null ? a.name : path(agents.get(a.parent_id)) + '/' + a.name
-  const options = [...agents.values()].map(a => [path(a), a.id]).sort(([a], [b]) => a < b ? -1 : 1)
-  const agent = el('select', { ariaLabel: 'Agent' }, ...options.map(([path, value]) => el('option', { value }, path)))
-  agent.value = id ?? options[0][1] // root is always the first
-  const name = el('input', { placeholder: 'Name, e.g. GITHUB_TOKEN', required: true, autocomplete: 'off', spellcheck: false })
-  // No spell checker, because some browsers send the text to a server for that.
-  const value = el('textarea', { placeholder: 'Value', rows: 5, required: true, autocomplete: 'off', spellcheck: false })
+// A form in a dialog, because the page behind it is redrawn all the time. `save` can fail.
+function openForm(title, hint, fields, save) {
   const error = el('p', { className: 'warn' })
   const dialog = el('dialog', {}, el('form', { onsubmit: async e => {
     e.preventDefault()
     try {
-      await api(`/agents/${agent.value}/secrets`, { name: name.value.trim(), value: value.value })
+      await save()
       dialog.close()
-      await refresh()
-      $('status').textContent = 'Secret saved'
+      await show(true)
     } catch (e) { error.textContent = e.message }
   } },
-    el('h1', {}, 'New secret'),
-    el('p', { className: 'dim' }, `Stored in the agent's folder ~/secrets. The agent is told the name, and can use the value but does not see it.`),
-    agent, name, value, error,
+    el('h1', {}, title), hint && el('p', { className: 'dim' }, hint), ...fields, error,
     el('div', { className: 'row' }, el('button', {}, 'Save'), el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'))))
   dialog.onclose = () => dialog.remove()
   document.body.append(dialog)
   dialog.showModal()
-  name.focus()
+}
+// No spell checker, because some browsers send the text to a server for that.
+const input = props => el('input', { autocomplete: 'off', spellcheck: false, ...props })
+const field = (label, e) => el('label', {}, label, e)
+function select(options, value) {
+  const e = el('select', {}, ...options.map(([value, text]) => el('option', { value }, text)))
+  e.value = value
+  return e
+}
+
+async function addSecret(id) {
+  const agents = new Map((await api('/agents')).map(a => [a.id, a]))
+  const path = a => a.parent_id === null ? a.name : path(agents.get(a.parent_id)) + '/' + a.name
+  const options = [...agents.values()].map(a => [a.id, path(a)]).sort(([, a], [, b]) => a < b ? -1 : 1)
+  const agent = select(options, id ?? options[0][0]) // root is always the first
+  const name = input({ placeholder: 'GITHUB_TOKEN', required: true, autofocus: true })
+  const value = el('textarea', { rows: 5, required: true, autocomplete: 'off', spellcheck: false })
+  openForm('New secret', `Stored in the agent's folder ~/secrets. The agent is told the name, and can use the value but does not see it.`,
+    [field('Agent', agent), field('Name', name), field('Value', value)],
+    () => api(`/agents/${agent.value}/secrets`, { name: name.value.trim(), value: value.value }))
 }
 $('secret').onclick = () => act(() => addSecret())
+
+// --- models ---
+
+function editProvider(p) {
+  const name = input({ value: p?.name || '', required: true, placeholder: 'Anthropic' })
+  const url = input({ value: p?.url || '', placeholder: 'https://api.anthropic.com' })
+  const key = input({ type: 'password', autocomplete: 'new-password', required: !p, placeholder: p ? 'unchanged' : '' })
+  openForm(p ? 'Change ' + p.name : 'New provider', 'Anthropic, or any endpoint that is compatible with its API.',
+    [field('Name', name), field('URL, without /v1/messages. Empty for Anthropic itself', url), field('API key', key)],
+    () => api('/providers', { id: p?.id || 0, name: name.value.trim(), url: url.value.trim(), key: key.value, enabled: p?.enabled ?? true }))
+}
+
+function editModel(provider, m, known) {
+  const number = value => input({ type: 'number', step: 'any', min: 0, required: true, value: value ?? '' })
+  const apiName = input({ value: m?.api_name || '', required: true, autofocus: true })
+  const name = input({ value: m?.name || '', placeholder: 'the same' })
+  const description = input({ value: m?.description || '', placeholder: 'cheap, for simple routine work' })
+  const price = { input: number(m?.input), cache_read: number(m?.cache_read), cache_write: number(m?.cache_write), output: number(m?.output) }
+  const effort = select([['', `don't send (also no thinking)`], ...['low', 'medium', 'high', 'xhigh', 'max'].map(x => [x, x])], m?.effort ?? 'medium')
+  const limit = number(m?.context_limit ?? 150000)
+  apiName.onchange = () => {
+    const k = known.find(k => k.name === apiName.value.trim())
+    if (!k) return
+    for (const x in price) price[x].value = +k.price[x].toFixed(4)
+    limit.value = k.context_limit
+  }
+  openForm(m ? 'Change ' + m.name : 'New model of ' + provider.name, 'Budgets are calculated from these prices, in USD per million tokens.', [
+    field('Name at the provider', apiName), field('Name for agents', name), field('What agents should use it for', description),
+    el('div', { className: 'pair' }, field('Input', price.input), field('Output', price.output), field('Cache read', price.cache_read), field('Cache write', price.cache_write)),
+    field('Effort', effort), field('Start with a fresh context after this many tokens', limit),
+  ], () => api('/models', {
+    id: m?.id || 0, provider_id: provider.id, api_name: apiName.value.trim(), name: name.value.trim() || apiName.value.trim(),
+    description: description.value.trim(), ...Object.fromEntries(Object.entries(price).map(([k, e]) => [k, +e.value])),
+    effort: effort.value, context_limit: Math.round(+limit.value), enabled: m?.enabled ?? true,
+  }))
+}
+
+async function showModels() {
+  const { providers, models, usage, known } = await api('/models')
+  const change = (path, body) => () => act(() => api(path, body || {}))
+  const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
+  const row = (p, m) => {
+    const u = usage[m.id]
+    return el('tr', { className: m.enabled && p.enabled ? '' : 'dim' },
+      cell(m.name, m.is_default && el('b', {}, ' (default)'), !m.enabled && ' (disabled)', m.description && el('div', { className: 'dim' }, m.description)),
+      cell(`$${m.input} / $${m.output}`), cell(m.effort || '–'),
+      cell(u ? `${usd(u.cost)}, ${Math.round(u.cached * 100)}% cached` : '–'),
+      el('td', { className: 'actions' },
+        button('Change', () => editModel(p, m, known)),
+        button('Test', async () => {
+          $('status').textContent = `Testing ${m.name} …`
+          try { $('status').textContent = m.name + ': ' + (await api(`/models/${m.id}/test`, {})).result } catch (e) { alert(`${m.name}: ${e.message}`); $('status').textContent = '' }
+        }),
+        !m.is_default && button('Make default', change(`/models/${m.id}/default`)),
+        !m.is_default && button(m.enabled ? 'Disable' : 'Enable', change('/models', { ...m, enabled: !m.enabled })),
+        !m.is_default && button('Delete', remove(`/models/${m.id}/delete`, m.name))))
+  }
+  return [
+    !models.length && el('p', {}, 'Agents need a model to run. Add a provider, and then a model. The first model becomes the default.'),
+    ...providers.flatMap(p => [
+      el('h2', { className: p.enabled ? '' : 'dim' }, p.name, !p.enabled && ' (disabled)'),
+      el('div', { className: 'meta' }, p.url || 'api.anthropic.com', button('Change', () => editProvider(p)),
+        button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
+        button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
+      table(['Model', 'Input / output', 'Effort', 'Last 7 days', ''], models.filter(m => m.provider_id === p.id).map(m => row(p, m))),
+      el('p', {}, el('button', { onclick: () => editModel(p, null, known) }, 'Add model')),
+    ]),
+    el('p', {}, el('button', { onclick: () => editProvider() }, 'Add provider')),
+  ]
+}
+
+async function changeModel(a) {
+  const { models } = await api('/models')
+  const model = select([['', `default (${models.find(m => m.is_default)?.name || 'none'})`], ...models.map(m => [m.id, m.name + (m.enabled ? '' : ' (disabled)')])], a.model_id ?? '')
+  openForm('Model of ' + a.name, 'Used from the next run on. A disabled model is replaced by the default one.', [field('Model', model)],
+    () => api(`/agents/${a.id}/model`, { model_id: model.value ? +model.value : null }))
+}
 
 async function showAgent(id) {
   const [d, agents] = await Promise.all([api('/agents/' + id), api('/agents')])
@@ -169,11 +254,12 @@ async function showAgent(id) {
   return [
     el('h1', {}, d.path),
     el('p', {}, el('span', { className: a.state === 'active' ? '' : 'warn' }, a.state === 'destroyed' ? 'destroyed' : state(a)),
-      a.spent !== undefined && `, spent ${usd(a.spent)} of ${usd(a.budget)} today, disk ${gb(a)}`),
+      a.spent !== undefined && `, model ${d.model || 'none'}, spent ${usd(a.spent)} of ${usd(a.budget)} today, disk ${gb(a)}`),
     a.state !== 'destroyed' && el('div', { className: 'row' },
       a.state === 'stopped'
         ? el('button', { onclick: () => act(() => api(`/agents/${id}/start`, {})) }, 'Start')
         : el('button', { onclick: () => act(() => api(`/agents/${id}/stop`, {})) }, 'Stop'),
+      el('button', { onclick: () => act(() => changeModel(a)) }, 'Change model'),
       limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
       limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
     a.state !== 'destroyed' && el('h2', {}, 'Secrets'),
@@ -208,17 +294,22 @@ async function showRun(id) {
 let shown = ''       // the current view's data, to redraw only on changes
 let followEnd = true // keep the newest message in view
 let turn = 0
+let ready = false    // whether we know that there is a model
 
 async function show(force) {
   const mine = ++turn
+  if (!ready) {
+    ready = true
+    try { if (!(await api('/models')).models.length) location.hash = '#models' } catch { ready = false }
+  }
   const [, kind, id] = location.hash.match(/^#([a-z]*)(\d*)$/) || [, '', '']
   const isMessages = kind === '' || kind === 'm'
-  const view = kind === 'agents' ? await showAgents() : kind === 'a' ? await showAgent(+id)
+  const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents() : kind === 'a' ? await showAgent(+id)
     : kind === 'r' ? await showRun(+id) : await showMessages(+id)
   if (mine !== turn) return // the user has moved on
   $('status').textContent = ''
   $('composer').hidden = !isMessages
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', (a.hash === '#agents') !== isMessages))
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isMessages ? '' : kind === 'models' ? '#models' : '#agents')))
   const next = el('main', {}, ...view.filter(Boolean))
   if (!force && next.innerHTML === shown) return
   const atEnd = innerHeight + scrollY >= document.body.scrollHeight - 40

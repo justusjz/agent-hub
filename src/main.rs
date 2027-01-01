@@ -6,20 +6,21 @@ mod db;
 mod disk;
 mod docker;
 mod log;
+mod models;
 mod secrets;
 mod task;
 mod tools;
 mod web;
 
 use agent::Outcome;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use config::Config;
 use db::{Agent, Db, From, Inbox, Message, now, today};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -44,7 +45,6 @@ const MAX_FAILURES: i64 = 3;
 pub struct Hub {
     cfg: Config,
     db: Db,
-    api: anthropic::Client,
     http: reqwest::Client,
     /// Something changed that may allow an agent to run or a message to be sent.
     wake: Notify,
@@ -57,7 +57,8 @@ pub struct Hub {
     /// Bytes used by each agent when last measured.
     disk: Mutex<HashMap<i64, u64>>,
     docker_lock: tokio::sync::Mutex<()>,
-    api_down: AtomicBool,
+    /// Ids of providers that don't work at the moment. 0: no model is enabled.
+    api_down: Mutex<HashSet<i64>>,
 }
 
 #[tokio::main]
@@ -69,15 +70,8 @@ async fn main() -> Result<()> {
     if db.root()?.is_none() {
         db.create_agent(None, "root", ROOT_BRIEF, cfg.root_budget, cfg.agent_disk)?;
     }
-    let key = std::env::var("ANTHROPIC_API_KEY").context("ANTHROPIC_API_KEY is not set")?;
-    let mut api = anthropic::Client::builder().api_key(&key);
-    if let Some(url) = &cfg.api_url {
-        // The key is sent as a bearer token. Some other servers expect it in this header.
-        api = api.base_url(url).default_header("x-api-key", &key);
-    }
     let hub = Arc::new(Hub {
         db,
-        api: api.build().context("settings of the model API")?,
         http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?,
         wake: Notify::new(),
         outbox: Notify::new(),
@@ -86,9 +80,10 @@ async fn main() -> Result<()> {
         running: Default::default(),
         disk: Default::default(),
         docker_lock: Default::default(),
-        api_down: false.into(),
+        api_down: Default::default(),
         cfg,
     });
+    models::import(&hub)?;
     if let Err(e) = docker::update(&hub).await {
         eprintln!("updating the agent image: {e:#}");
     }
@@ -211,7 +206,7 @@ impl Hub {
                 self.db.end_run(run, "done")?;
                 self.db.reset_failures(a.id)?;
                 self.db.finish_task_messages(a.id)?;
-                self.api_down.store(false, Ordering::Relaxed);
+                self.api_down.lock().unwrap().remove(&0);
             }
             Ok(Outcome::ContextFull) => {
                 self.db.end_run(run, "context full, continuing in a new run")?;
@@ -221,7 +216,7 @@ impl Hub {
                 self.db.end_run(run, "daily budget used up")?;
                 self.db.retry(a.id, today() + 86400, a.failures)?;
                 if self.db.claim_budget_notice(who.id)? {
-                    let how = if who.parent_id.is_some() { "with set_limits" } else { "in the web UI" };
+                    let how = if who.parent_id.is_some() { "with configure_agent" } else { "in the web UI" };
                     let text = format!(
                         "{:?} has used up its daily budget of ${:.2}. It and its children pause until 00:00 UTC, unless \
                          you raise the budget {how}.",
@@ -231,13 +226,16 @@ impl Hub {
                     self.post(From::Hub, who.parent_id, &text, &[])?;
                 }
             }
-            Ok(Outcome::ApiDown(e)) => {
-                self.db.end_run(run, &format!("model API not available: {e}"))?;
+            Ok(Outcome::ApiDown(id, name, e)) => {
+                self.db.end_run(run, &format!("{name} is not available: {e}"))?;
                 self.db.retry(a.id, now() + 300, a.failures)?;
-                if !self.api_down.swap(true, Ordering::Relaxed) {
-                    let text = format!("The model API does not work: {e}\nAll agents keep trying every 5 minutes.");
-                    self.post(From::Hub, None, &text, &[])?;
-                }
+                let text = format!("The model provider {name} does not work: {e}\nAgents that use it keep trying every 5 minutes.");
+                self.report_outage(id, &text)?;
+            }
+            Ok(Outcome::NoModel) => {
+                self.db.end_run(run, "no model is set up")?;
+                self.db.retry(a.id, now() + 300, a.failures)?;
+                self.report_outage(0, "No model is set up. Add one in the web UI, on the page Models.")?;
             }
             Err(e) => {
                 self.db.end_run(run, &format!("failed: {e:#}"))?;
@@ -256,6 +254,14 @@ impl Hub {
         let memory = self.commit(a).await;
         if self.db.last_run(a.id)?.is_some_and(|(outcome, _)| outcome == "done") {
             self.maybe_dream(a, run, memory)?;
+        }
+        Ok(())
+    }
+
+    /// Tells the human once.
+    fn report_outage(&self, provider: i64, text: &str) -> Result<()> {
+        if self.api_down.lock().unwrap().insert(provider) {
+            self.post(From::Hub, None, text, &[])?;
         }
         Ok(())
     }

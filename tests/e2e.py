@@ -113,7 +113,7 @@ def main():
     }
     first = human(script(
         [make(n, **({"daily_budget": 0.3} if n == "pricey" else {})) for n in children] + [make("Bad Name"), make("worker")],
-        [["set_limits", {"name": "hog", "disk": 0.05}]] + [post(n, s) for n, s in children.items()] + [post("stranger", "x")],
+        [["configure_agent", {"name": "hog", "disk": 0.05}]] + [post(n, s) for n, s in children.items()] + [post("stranger", "x")],
         [post("parent", "children are working <b>&</b>", [-1]), FINISH]))
     wait("root answers", lambda: told("children are working"), 60)
     check("the answer refers to the question", told("children are working")["refs"] == [first])
@@ -144,7 +144,7 @@ def main():
     # Budget: 100000 tokens are $0.40, more than the $0.30 allowed.
     wait("budget stops the agent", lambda: "daily budget used up" in outcomes("pricey"))
     wait("its parent is told about the budget", lambda: any("used up its daily budget" in m["body"] for m in details("root")["messages"]))
-    human(script([["set_limits", {"name": "pricey", "daily_budget": 50}], FINISH]))
+    human(script([["configure_agent", {"name": "pricey", "daily_budget": 50}], FINISH]))
     # The script starts over in the new run, so it spends another $0.40 and finishes.
     wait("a higher budget lets it continue", lambda: outcomes("pricey")[0] == "done")
 
@@ -269,6 +269,32 @@ def main():
     check("the value is nowhere else", value not in seen() and not sh("grep", "-rl", "--include=*.db*", "--include=*.txt", value, DATA, check=False))
     http(f"{HUB}/api/agents/{ids['worker']}/secrets", {"name": "TOKEN"})
     wait("a secret can be deleted", lambda: details("worker")["secrets"] == [])
+
+    # Models
+    def models(): return http(HUB + "/api/models")[1]
+    first = models()
+    check("the model from the environment is taken over", [(m["name"], m["is_default"]) for m in first["models"]] == [("other-model", True)])
+    provider = {"name": "second", "url": "http://fakeapi/", "key": "second-key", "enabled": True}
+    provider["id"] = http(HUB + "/api/providers", provider)[1]["id"]
+    model = {"provider_id": provider["id"], "name": "cheap", "api_name": "cheap-model", "description": "for routine work", "input": 0.1,
+             "cache_read": 0.01, "cache_write": 0.1, "output": 0.5, "effort": "", "context_limit": 50000, "enabled": True}
+    model["id"] = http(HUB + "/api/models", model)[1]["id"]
+    check("keys are not shown", "second-key" not in json.dumps(models()) and len(models()["providers"]) == 2)
+    check("the default model cannot be disabled", http(HUB + "/api/models", {**first["models"][0], "enabled": False})[0] == 400)
+    check("a model can be tested", http(f"{HUB}/api/models/{model['id']}/test", {})[1]["result"].startswith("It works"))
+    human(script([["create_agent", {"name": "x", "brief": "b", "model": "nope"}], ["create_agent", {"name": "thrifty", "brief": "b", "model": "cheap"}], post("thrifty", "hello"),
+                  ["configure_agent", {"name": "evil", "model": "cheap"}]], [FINISH]))
+    def used(name): return [r["model"] for r in http(API)[1]["requests"] if f'You are \\"root/{name}\\"' in json.dumps(r["messages"][0])]
+    wait("a child uses the model chosen for it", lambda: used("thrifty")[-1] == "cheap-model")
+    check("an unknown model is refused", 'no model named "nope"' in outputs("root") and "x" not in agents())
+    check("a model of an existing child can be changed", details("evil")["model"] == "cheap")
+    check("agents know the choices", "cheap: $0.1 in, $0.5 out per million tokens. for routine work" in seen())
+    wait("usage is counted for each model", lambda: models()["usage"][str(model["id"])]["calls"] >= 1)
+    http(HUB + "/api/providers", {**provider, "key": "", "enabled": False})
+    human(script([post("thrifty", "hello again")], [FINISH]))
+    wait("without its model, an agent uses the default one", lambda: used("thrifty")[-1] == "other-model")
+    http(f"{HUB}/api/providers/{provider['id']}/delete", {})
+    check("a provider can be deleted", len(models()["providers"]) == 1 and details("evil")["model"] == "other-model")
 
     # The human answers and stops
     m = told("children are working")

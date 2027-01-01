@@ -47,3 +47,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--box); bo
 dialog { width: min(32rem, 92vw); background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
 dialog form { display: grid; gap: .6rem; }
 dialog p { margin: 0; }
+label { display: grid; gap: .2rem; font-size: .85rem; color: var(--dim); }
+label > * { font-size: 15px; }
+.pair { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
+td.actions button { margin-right: .75rem; font-size: .85rem; }

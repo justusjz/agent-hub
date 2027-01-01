@@ -27,14 +27,14 @@ only carry requests and information. Messages between parent and child don't nee
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have twelve tools: `bash`, `wait`, `create_agent`, `set_limits`,
+containers through the Docker socket. Agents have twelve tools: `bash`, `wait`, `create_agent`, `configure_agent`,
 `destroy_agent`, `share_secret`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_inbox` and `delete_inbox`.
 
 ## Install
 
 You need an x86-64 Linux machine used for nothing else, with Docker (Compose 2.23.1 or later), and a
-domain pointing to it. Copy [`docker-compose.yml`](docker-compose.yml) there, put the three values
+domain pointing to it. Copy [`docker-compose.yml`](docker-compose.yml) there, put the two values
 described at its top into `.env` next to it, and run `docker compose up -d`.
 
 - **Web UI:** `https://<HUB_DOMAIN>`
@@ -44,10 +44,16 @@ described at its top into `.env` next to it, and run `docker compose up -d`.
 To update, run `docker compose pull && docker compose up -d`. If there is a new agent image, the hub
 recreates the containers. All other settings are listed in the compose file.
 
-To use another endpoint that is compatible with the Anthropic API, see the top of the compose file. Budgets
-are calculated from `MODEL_PRICE` then.
+## Models
 
-The default model, Claude Opus 5.6, requires 30-day data retention in your Anthropic organization.
+The page *Models* lists providers, which are Anthropic or any endpoint compatible with its API, and their
+models with prices. One model is the default. Agents see the enabled models and choose one for each child,
+and you can change the model of any agent on its page. An agent whose model is disabled uses the default one.
+
+*Test* sends a small request like those of agents. If a model does not know effort or thinking, set its
+effort to "don't send". The share of cached input shows whether prompt caching works. Without it, long runs
+are several times as expensive. API keys are stored in `hub.db`. Claude Opus 5.6 requires 30-day data
+retention in your Anthropic organization.
 
 ## Secrets
 
@@ -68,7 +74,7 @@ also send it somewhere or print it in another form. Give tokens as few permissio
 | An agent uses 80% of its disk limit | Tells the agent |
 | It uses more than the limit | Stops the agent and its container, and tells its parent |
 | The machine's disk is almost full | Stops whichever agent is writing a lot, and tells you |
-| The model API fails | Everyone retries every 5 minutes, and you are told once |
+| A model provider fails | Agents that use it retry every 5 minutes, and you are told once |
 | The context is nearly full | The agent saves its state and continues in a fresh run |
 | The hub restarts | Interrupted runs are repeated from the beginning |
 
@@ -81,7 +87,7 @@ They are calculated from list prices. Also set a spend limit in the Anthropic Co
 ## Files
 
 ```
-$DATA_DIR/hub.db                            agents, messages, costs
+$DATA_DIR/hub.db                            agents, messages, costs, API keys of models
 $DATA_DIR/agents/root/home                  root's home directory
 $DATA_DIR/agents/root/logs                  one text file for each run
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
@@ -119,6 +125,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/tools.rs` | The tools |
 | `src/docker.rs` | Containers |
 | `src/task.rs`, `src/task.sh` | Commands of agents, which move to the background after 5 seconds |
+| `src/models.rs` | Providers, models and how requests to them look |
 | `src/log.rs` | Log files |
 | `src/secrets.rs` | Storing secrets and hiding them from the model |
 | `src/disk.rs` | Disk limits |

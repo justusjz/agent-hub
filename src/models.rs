@@ -1,0 +1,187 @@
+//! Model providers and models, managed in the web UI. Every agent runs on the model chosen for it,
+//! or on the default one.
+
+use crate::{Hub, config, db::Agent, tools};
+use anthropic::types::beta::messages::{
+    BetaCacheControl, BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaTextBlockParam,
+    BetaThinkingConfigAdaptive, BetaThinkingDisplayMode, MessageCreateParams,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// Low enough that the SDK allows it without streaming, and retries the whole request on errors.
+pub const MAX_TOKENS: i64 = 20_000;
+
+const SYSTEM: &str = include_str!("prompt.md");
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Provider {
+    #[serde(default)]
+    pub id: i64,
+    pub name: String,
+    /// Empty: Anthropic itself.
+    pub url: String,
+    /// Never sent to the browser. Empty when changing a provider: keep the old one.
+    #[serde(skip_serializing, default)]
+    pub key: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Model {
+    #[serde(default)]
+    pub id: i64,
+    pub provider_id: i64,
+    /// What agents call it.
+    pub name: String,
+    /// What the provider calls it.
+    pub api_name: String,
+    /// Tells agents what to use it for.
+    pub description: String,
+    #[serde(flatten)]
+    pub price: Price,
+    /// Empty: send neither effort nor thinking, for models that don't know them.
+    pub effort: String,
+    /// Tokens after which an agent saves its state and starts with a fresh context.
+    pub context_limit: i64,
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// USD per million tokens.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub cache_read: f64,
+    pub cache_write: f64,
+    pub output: f64,
+}
+
+/// List prices as of December 2026, and the context limit that makes sense.
+pub const KNOWN: [(&str, f64, f64, f64, i64); 9] = [
+    ("claude-opus-5-6", 4.0, 0.20, 20.0, 150_000),
+    ("claude-opus-5-5", 4.0, 0.20, 20.0, 150_000),
+    ("claude-sonnet-5-6", 2.0, 0.10, 10.0, 150_000),
+    ("claude-sonnet-5-5", 2.0, 0.10, 10.0, 150_000),
+    ("claude-haiku-5-5", 0.10, 0.01, 0.50, 75_000), // five times as expensive above 100000 tokens
+    ("claude-fable-5-2", 8.0, 0.20, 40.0, 150_000),
+    ("claude-opus-5", 5.0, 0.50, 25.0, 150_000),
+    ("claude-opus-4-8", 5.0, 0.50, 25.0, 150_000),
+    ("claude-sonnet-5", 2.0, 0.20, 10.0, 150_000),
+];
+
+pub fn list_price(model: &str) -> Option<Price> {
+    let (_, input, cache_read, output, _) = *KNOWN.iter().find(|k| k.0 == model)?;
+    Some(Price { input, cache_read, cache_write: input * 1.25, output })
+}
+
+impl Provider {
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.name.trim().is_empty(), "the provider needs a name");
+        ensure!(self.url.is_empty() || self.url.starts_with("http"), "the URL must start with https:// or http://");
+        Ok(())
+    }
+
+    pub fn client(&self) -> Result<anthropic::Client> {
+        let mut c = anthropic::Client::builder().api_key(&self.key);
+        if !self.url.is_empty() {
+            // The key is sent as a bearer token. Some other servers expect it in this header.
+            c = c.base_url(&self.url).default_header("x-api-key", &self.key);
+        }
+        c.build().with_context(|| format!("settings of the provider {:?}", self.name))
+    }
+}
+
+impl Model {
+    pub fn check(&self) -> Result<()> {
+        ensure!(!self.name.trim().is_empty() && !self.api_name.trim().is_empty(), "the model needs a name");
+        ensure!(self.effort.is_empty() || EFFORTS.contains(&self.effort.as_str()), "unknown effort {:?}", self.effort);
+        ensure!(self.context_limit >= 20_000, "the context limit must be at least 20000 tokens");
+        let p = self.price;
+        ensure!([p.input, p.cache_read, p.cache_write, p.output].iter().all(|x| *x >= 0.0), "prices cannot be negative");
+        Ok(())
+    }
+
+    /// A request with everything that is the same in every run.
+    pub fn request(&self, provider: &Provider, first: String) -> Result<MessageCreateParams> {
+        let mut params = MessageCreateParams::new(&self.api_name, [BetaMessageParam::user(first)], MAX_TOKENS)
+            // The first breakpoint is shared by all agents, the second one moves along with the run.
+            .system([BetaTextBlockParam::new(SYSTEM).cache_control(BetaCacheControl::ephemeral())])
+            .cache_control(BetaCacheControl::ephemeral());
+        if !self.effort.is_empty() {
+            let effort: BetaEffortLevel = serde_json::from_value(self.effort.clone().into())?;
+            // Summaries of its thoughts are for the log. Without this, they are empty.
+            params = params
+                .thinking(BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized))
+                .output_config(BetaOutputConfig::new().effort(effort));
+        }
+        for tool in tools::definitions() {
+            params = params.add_tool(tool);
+        }
+        if provider.url.is_empty() && !self.api_name.contains("haiku") {
+            // If a safety classifier declines, the API answers with another model.
+            params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
+        }
+        Ok(params)
+    }
+}
+
+/// The model an agent runs on: its own if that is enabled, otherwise the default one.
+pub fn of(hub: &Hub, agent: &Agent) -> Result<Option<(Model, Provider)>> {
+    let usable = usable(hub)?;
+    let own = usable.iter().find(|(m, _)| Some(m.id) == agent.model_id);
+    Ok(own.or(usable.iter().find(|(m, _)| m.is_default)).cloned())
+}
+
+/// Enabled models of enabled providers.
+fn usable(hub: &Hub) -> Result<Vec<(Model, Provider)>> {
+    let providers = hub.db.providers()?;
+    let models = hub.db.models()?.into_iter().filter(|m| m.enabled);
+    Ok(models.filter_map(|m| Some((m.clone(), providers.iter().find(|p| p.id == m.provider_id && p.enabled)?.clone()))).collect())
+}
+
+/// What an agent can choose from for its children.
+pub fn list(hub: &Hub) -> Result<String> {
+    let line = |m: &Model| {
+        let default = if m.is_default { " (default)" } else { "" };
+        format!("{}{default}: ${} in, ${} out per million tokens. {}", m.name, m.price.input, m.price.output, m.description)
+    };
+    Ok(usable(hub)?.iter().map(|(m, _)| line(m).trim_end().to_string()).collect::<Vec<_>>().join("\n"))
+}
+
+/// Finds a model that an agent named. "default" stands for whatever the default is.
+pub fn named(hub: &Hub, name: &str) -> Result<Option<i64>> {
+    if name == "default" {
+        return Ok(None);
+    }
+    match usable(hub)?.iter().find(|(m, _)| m.name == name) {
+        Some((m, _)) => Ok(Some(m.id)),
+        None => bail!("there is no model named {name:?}. Choose one of these:\n{}", list(hub)?),
+    }
+}
+
+/// Makes a tiny request that looks like a real one, to find out whether the provider accepts it.
+pub async fn test(hub: &Hub, id: i64) -> Result<String> {
+    let model = hub.db.model(id)?;
+    let provider = hub.db.provider(model.provider_id)?;
+    let text = "This is a test of the connection. Call the tool list_agents, and nothing else.";
+    let params = model.request(&provider, text.into())?;
+    let client = provider.client()?;
+    let call = async { client.beta().messages().create(&params).await };
+    let reply = tokio::time::timeout(Duration::from_secs(60), call).await.context("no answer within 60 seconds")??;
+    ensure!(reply.tool_uses().next().is_some(), "the model answered, but did not call a tool as it was told to");
+    Ok("It works, including tool calls.".into())
+}
+
+/// Takes over the model from the environment variables when there is none yet.
+pub fn import(hub: &Hub) -> Result<()> {
+    if !hub.db.providers()?.is_empty() {
+        return Ok(());
+    }
+    let Some((provider, mut model)) = config::first_model()? else { return Ok(()) };
+    model.provider_id = hub.db.save_provider(&provider)?;
+    hub.db.save_model(&model).map(drop)
+}

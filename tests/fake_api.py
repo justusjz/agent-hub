@@ -10,7 +10,10 @@ requests, problems, lock = [], [], threading.Lock()
 
 def check(r):
     m = r["messages"]
-    if r["thinking"] != {"type": "adaptive", "display": "summarized"}:
+    if r["model"] == "cheap-model":
+        if "thinking" in r or "output_config" in r:
+            problems.append("sent what this model does not know")
+    elif r["thinking"] != {"type": "adaptive", "display": "summarized"}:
         problems.append("no readable thinking")
     if json.dumps(r).count('"cache_control": {') > 4:
         problems.append("more than 4 cache breakpoints")
@@ -50,7 +53,8 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             check(r)
             used = (self.headers["authorization"], self.headers["x-api-key"], r["model"])
-            if used[:2] != ("Bearer test", "test") or used[2] not in ("other-model", "claude-opus-5-6") or "fallbacks" in r:
+            key = "second-key" if used[2] == "cheap-model" else "test"
+            if used[:2] != (f"Bearer {key}", key) or used[2] not in ("other-model", "claude-opus-5-6", "cheap-model") or "fallbacks" in r:
                 problems.append(f"wrong credentials, model or options: {used}")
             requests.append(r)
             n = len(requests)
@@ -67,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
                 found = re.findall(r'<message id="#(\d+)"[^>]*>\nSCRIPT (.*)', text.split("Your unfinished messages:")[-1])
                 for id, script in found[-1:]:
                     turns = turns + fill(json.loads(script), int(id))
+        if "This is a test of the connection" in json.dumps(r["messages"][0]):
+            turns = [[["list_agents", {}]]]
         turn, stop, tokens = turns[0] if turns else [], "end_turn", 1000
         if isinstance(turn, dict):
             if "error" in turn:

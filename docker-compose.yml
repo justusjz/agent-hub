@@ -1,16 +1,10 @@
 # The whole installation. Fill in a file named .env next to this one, then: docker compose up -d
 #
-#   ANTHROPIC_API_KEY=sk-ant-...
 #   HUB_DOMAIN=hub.example.com
 #   PASSWORD=...                 at least 16 characters, for the web UI and for ntfy (user "hub")
 #
-# To use another endpoint that is compatible with the Anthropic API, add these:
-#
-#   ANTHROPIC_BASE_URL=https://llm.example.com     without /v1/messages
-#   MODEL=...                    the model's name there
-#   MODEL_PRICE=3,0.3,3.75,15    USD per million tokens: input, cache read, cache write, output
-#
-# The domain must point to this machine. To update: docker compose pull && docker compose up -d
+# The domain must point to this machine. Then open https://<HUB_DOMAIN> and set up a model there.
+# To update: docker compose pull && docker compose up -d
 name: agent-hub
 
 services:
@@ -26,10 +20,11 @@ services:
       # Same path inside and outside, because the hub tells Docker which host directories to mount.
       - ${DATA_DIR:-/srv/agent-hub}:${DATA_DIR:-/srv/agent-hub}
     environment:
-      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?}
+      # Only read as long as no model is set up in the web UI. All of them can be left out.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
-      MODEL: ${MODEL:-claude-opus-5-6}
-      MODEL_PRICE: ${MODEL_PRICE:-} # only needed for models the hub does not know
+      MODEL: ${MODEL:-}
+      MODEL_PRICE: ${MODEL_PRICE:-}
       PUBLIC_URL: https://${HUB_DOMAIN:?}
       HUB_PASSWORD: ${PASSWORD:?}
       DATA_DIR: ${DATA_DIR:-/srv/agent-hub}
@@ -39,14 +34,12 @@ services:
       NTFY_USER: hub
       NTFY_PASSWORD: ${PASSWORD:?}
       # Optional, with their defaults:
-      # EFFORT: medium          # low, medium, high, xhigh, max
       # ROOT_BUDGET: 20         # USD per day for everything together. Only used when root is created
       # AGENT_BUDGET: 5         # USD per day for a new agent, unless its parent says otherwise
       # AGENT_DISK: 10          # GB for a new agent, unless its parent says otherwise
       # DISK_RESERVE: ""        # GB to keep free on this machine, by default 10% but at most 10 GB
       # MAX_RUNS: 4             # agents working at the same time, not counting root
       # MAX_AGENTS: 50
-      # CONTEXT_LIMIT: 150000   # tokens after which an agent saves its state and starts fresh
       # DREAM_RUNS: 20          # runs after which an agent dreams, 0 for never
       # AGENT_MEMORY: 2g        # per container
       # AGENT_CPUS: 2           # per container

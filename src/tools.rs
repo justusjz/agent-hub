@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{Agent, From, Inbox},
-    docker,
+    docker, models,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
@@ -39,16 +39,19 @@ pub fn definitions() -> Vec<BetaTool> {
                 "name": {"type": "string", "description": "Lowercase letters, digits and dashes."},
                 "brief": {"type": "string", "description": "What the agent is permanently responsible for. Shown to it in every run."},
                 "daily_budget": {"type": "number", "description": "USD per day, including its own children. Leave out for the default."},
+                "model": {"type": "string", "description": "One of the listed models. Leave out for the default."},
             }),
             vec!["name", "brief"],
         ),
         (
-            "set_limits",
-            "Change a child's daily budget, disk limit or both. If its budget ran out, it continues right away.",
+            "configure_agent",
+            "Change a child's daily budget, disk limit or model. If its budget ran out, it continues right away. A new model \
+             is used from its next run on.",
             json!({
                 "name": {"type": "string"},
                 "daily_budget": {"type": "number", "description": "USD per day, including its own children."},
                 "disk": {"type": "number", "description": "GB for its home directory and installed packages."},
+                "model": {"type": "string", "description": "One of the listed models, or \"default\"."},
             }),
             vec!["name"],
         ),
@@ -125,13 +128,15 @@ struct CreateAgent {
     name: String,
     brief: String,
     daily_budget: Option<f64>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct SetLimits {
+struct ConfigureAgent {
     name: String,
     daily_budget: Option<f64>,
     disk: Option<f64>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -219,15 +224,21 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             ensure!(db.agents()?.len() < hub.cfg.max_agents, "the limit of {} agents is reached", hub.cfg.max_agents);
             let budget = i.daily_budget.unwrap_or(hub.cfg.agent_budget);
             ensure!(budget > 0.0, "daily_budget must be positive");
+            let model = i.model.as_deref().map_or(Ok(None), |name| models::named(hub, name))?;
             let child = db.agent(db.create_agent(Some(me.id), &i.name, &i.brief, budget, hub.cfg.agent_disk)?)?;
+            db.set_model(child.id, model)?;
             docker::ensure(hub, &child).await?;
             Ok(format!("Created {:?} with a budget of ${budget:.2} per day. Post it a message to start it.", i.name))
         }
-        "set_limits" => {
-            let i: SetLimits = parse(input)?;
+        "configure_agent" => {
+            let i: ConfigureAgent = parse(input)?;
             let child = db.child(me.id, &i.name)?;
-            ensure!(i.daily_budget.is_some() || i.disk.is_some(), "give a daily_budget or a disk limit");
+            ensure!(i.daily_budget.is_some() || i.disk.is_some() || i.model.is_some(), "give a daily_budget, disk or model");
             ensure!(i.daily_budget.into_iter().chain(i.disk).all(|x| x > 0.0), "limits must be positive");
+            if let Some(name) = &i.model {
+                db.set_model(child.id, models::named(hub, name)?)?;
+                hub.wake.notify_one();
+            }
             if let Some(gb) = i.disk {
                 db.set_disk_limit(child.id, gb)?;
             }
@@ -352,8 +363,9 @@ pub fn overview(hub: &Hub, id: i64) -> Result<String> {
             None => "never ran".into(),
         };
         lines.push(format!(
-            "{}: {state}, {} open messages, ${:.2} of ${:.2} spent today, {:.2} of {} GB disk, {last}",
+            "{}: {state}, model {}, {} open messages, ${:.2} of ${:.2} spent today, {:.2} of {} GB disk, {last}",
             hub.db.path(a.id)?[above..].join("/"),
+            models::of(hub, a)?.map_or("none".into(), |(m, _)| m.name),
             hub.db.open_count(a.id)?,
             hub.db.spent_today(a.id)?,
             a.budget,

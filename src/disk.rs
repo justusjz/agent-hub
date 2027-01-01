@@ -108,7 +108,7 @@ async fn stop(hub: &Hub, a: &Agent, why: &str) -> Result<()> {
     docker::stop(hub, a).await?;
     let how = if a.parent_id.is_some() {
         "Clean up with bash and its `agent` parameter, which starts the container again, or raise the limit with \
-         set_limits. Then post it a message to start it again."
+         configure_agent. Then post it a message to start it again."
     } else {
         "Raise its limit in the web UI, or post it a message to start it again and clean up."
     };

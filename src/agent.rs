@@ -1,22 +1,20 @@
 //! One run of an agent: from being woken to having nothing left to say.
 
-use crate::{Hub, db::Agent, docker, log::Log, secrets, tools};
+use crate::{
+    Hub,
+    db::Agent,
+    docker,
+    log::Log,
+    models::{self, MAX_TOKENS, Model},
+    secrets, tools,
+};
 use anthropic::{
     ApiErrorKind, CallError,
     error::ErrorCode,
-    types::beta::messages::{
-        BetaCacheControl, BetaContentBlock, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam, BetaMessage,
-        BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaTextBlockParam, BetaThinkingConfigAdaptive,
-        BetaThinkingDisplayMode, MessageCreateParams,
-    },
+    types::beta::messages::{BetaContentBlock, BetaContentBlockParam, BetaMessage, BetaMessageParam, BetaStopReason},
 };
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
-
-/// Low enough that the SDK allows it without streaming, and retries the whole request on errors.
-const MAX_TOKENS: i64 = 20_000;
-
-const SYSTEM: &str = include_str!("prompt.md");
 
 /// How a run ended.
 pub enum Outcome {
@@ -25,8 +23,10 @@ pub enum Outcome {
     ContextFull,
     /// The daily budget of this agent, or of the given ancestor, is used up.
     OverBudget(Agent),
-    /// The model API does not work, which is not the agent's fault.
-    ApiDown(String),
+    /// The model API does not work, which is not the agent's fault. With the provider's id and name.
+    ApiDown(i64, String, String),
+    /// No model is set up or enabled.
+    NoModel,
 }
 
 pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
@@ -34,39 +34,27 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
     if let Some(a) = hub.db.over_budget(me.id)? {
         return Ok(Outcome::OverBudget(a));
     }
+    let Some((model, provider)) = models::of(&hub, &me)? else { return Ok(Outcome::NoModel) };
+    let api = provider.client()?;
     docker::ensure(&hub, &me).await?;
-    let first = secrets::hide(&hub, me.id, context(&hub, &me).await?)?;
+    let first = secrets::hide(&hub, me.id, context(&hub, &me, &model).await?)?;
     let log = Log::create(&hub, me.id, run)?;
     log.add("hub", &[BetaContentBlockParam::text(&first)])?;
 
-    let effort: BetaEffortLevel = serde_json::from_value(hub.cfg.effort.clone().into())?;
-    let mut params = MessageCreateParams::new(&hub.cfg.model, [BetaMessageParam::user(first)], MAX_TOKENS)
-        // The first breakpoint is shared by all agents, the second one moves along with the run.
-        .system([BetaTextBlockParam::new(SYSTEM).cache_control(BetaCacheControl::ephemeral())])
-        .cache_control(BetaCacheControl::ephemeral())
-        // Summaries of its thoughts are for the log. Without this, they are empty.
-        .thinking(BetaThinkingConfigAdaptive::new().display(BetaThinkingDisplayMode::Summarized))
-        .output_config(BetaOutputConfig::new().effort(effort));
-    for tool in tools::definitions() {
-        params = params.add_tool(tool);
-    }
-    if hub.cfg.api_url.is_none() && !hub.cfg.model.contains("haiku") {
-        // If a safety classifier declines, the API answers with another model.
-        params = params.add_beta("server-side-fallback-2026-07-01").fallbacks(BetaFallbacksParam::Default);
-    }
-
+    let mut params = model.request(&provider, first)?;
     let mut cut_off = 0;
     let mut context_full = false;
     loop {
         if let Some(a) = hub.db.over_budget(me.id)? {
             return Ok(Outcome::OverBudget(a));
         }
-        let mut reply = match hub.api.beta().messages().create(&params).await {
+        let mut reply = match api.beta().messages().create(&params).await {
             Ok(reply) => reply,
-            Err(e) if is_outage(&e) => return Ok(Outcome::ApiDown(e.to_string())),
+            Err(e) if is_outage(&e) => return Ok(Outcome::ApiDown(provider.id, provider.name, e.to_string())),
             Err(e) => return Err(e.into()),
         };
-        let used = record(&hub, &me, run, &reply)?;
+        hub.api_down.lock().unwrap().remove(&provider.id);
+        let used = record(&hub, &me, run, &model, &reply)?;
         log.add("agent", &reply.content)?;
         // The API sends empty text blocks but does not accept them.
         reply.content.retain(|b| !matches!(b, BetaContentBlock::Text(t) if t.text.is_empty()));
@@ -122,10 +110,10 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             let text = secrets::hide(&hub, me.id, format!("New message:\n{}", hub.render(&me, m)?))?;
             next.push(BetaContentBlockParam::text(text));
         }
-        if used > hub.cfg.context_limit * 5 / 4 {
+        if used > model.context_limit * 5 / 4 {
             return Ok(Outcome::ContextFull);
         }
-        if used > hub.cfg.context_limit && !context_full {
+        if used > model.context_limit && !context_full {
             context_full = true;
             next.push(BetaContentBlockParam::text(
                 "[hub] Your context is nearly full. Write what you need to continue to ~/MEMORY.md now, then end the \
@@ -138,7 +126,7 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 }
 
 /// Everything an agent knows when it wakes up.
-async fn context(hub: &Hub, me: &Agent) -> Result<String> {
+async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
     let db = &hub.db;
     // Read inside the container: on the host, MEMORY.md could be a symlink to the hub's own files.
     let script = "head -c 10M MEMORY.md 2>/dev/null | wc -c; head -c 30000 MEMORY.md 2>/dev/null";
@@ -158,6 +146,7 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
         None => "You are the root agent. Your parent is the human.\n".into(),
     };
     s += &format!("Spent today: ${:.2} of ${:.2}.\n", db.spent_today(me.id)?, me.budget);
+    s += &format!("You run on the model {:?}.\n", model.name);
     if let Some((outcome, at)) = db.last_run(me.id)? {
         s += &format!("Your last run ended {}: {outcome}.\n", crate::time(at));
     }
@@ -167,6 +156,7 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
     if size > 30_000 {
         s += &format!("[hub] MEMORY.md has {size} bytes, but you only see the first 30000. Move details to ~/notes/ now.\n");
     }
+    s += &format!("\n<models>\n{}\n</models>\n", models::list(hub)?);
     let children = tools::overview(hub, me.id)?;
     if !children.is_empty() {
         s += &format!("\n<descendants>\n{children}\n</descendants>\n");
@@ -200,19 +190,19 @@ async fn context(hub: &Hub, me: &Agent) -> Result<String> {
 }
 
 /// Saves what the call cost. Returns the size of the context so far, in tokens.
-fn record(hub: &Hub, me: &Agent, run: i64, reply: &BetaMessage) -> Result<i64> {
+fn record(hub: &Hub, me: &Agent, run: i64, model: &Model, reply: &BetaMessage) -> Result<i64> {
     let u = &reply.usage;
     let read = u.cache_read_input_tokens.unwrap_or(0);
     let write = u.cache_creation_input_tokens.unwrap_or(0);
-    let model = reply.model.to_string();
+    let name = reply.model.to_string();
     // A fallback model has its own price.
-    let p = if model == hub.cfg.model { None } else { crate::config::list_price(&model) }.unwrap_or(hub.cfg.price);
+    let p = if name == model.api_name { None } else { models::list_price(&name) }.unwrap_or(model.price);
     let cost = (u.input_tokens as f64 * p.input
         + read as f64 * p.cache_read
         + write as f64 * p.cache_write
         + u.output_tokens as f64 * p.output)
         / 1e6;
-    hub.db.call(run, me.id, &model, [u.input_tokens, read, write, u.output_tokens], cost)?;
+    hub.db.call(run, me.id, (&name, model.id), [u.input_tokens, read, write, u.output_tokens], cost)?;
     Ok(u.input_tokens + read + write + u.output_tokens)
 }
 

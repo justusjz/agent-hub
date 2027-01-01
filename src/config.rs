@@ -1,5 +1,6 @@
-//! Settings, all from environment variables. See docker-compose.yml.
+//! Settings from environment variables. See docker-compose.yml.
 
+use crate::models::{Model, Price, Provider, list_price};
 use anyhow::{Context, Result, bail};
 use std::{env, path::PathBuf, str::FromStr};
 
@@ -8,11 +9,6 @@ pub struct Config {
     pub listen: String,
     pub public_url: String,
     pub password: String,
-    pub model: String,
-    pub effort: String,
-    /// Not Anthropic's own API, but something compatible with it.
-    pub api_url: Option<String>,
-    pub price: Price,
     pub root_budget: f64,
     pub agent_budget: f64,
     /// GB per agent.
@@ -22,7 +18,6 @@ pub struct Config {
     pub disk_check_seconds: u64,
     pub max_runs: usize,
     pub max_agents: usize,
-    pub context_limit: i64,
     /// An agent dreams after this many runs. 0: never.
     pub dream_runs: i64,
     /// Wait this long after a failed run, and longer after each further failure.
@@ -47,28 +42,6 @@ pub struct Ntfy {
     pub password: String,
 }
 
-/// USD per million tokens.
-#[derive(Clone, Copy)]
-pub struct Price {
-    pub input: f64,
-    pub cache_read: f64,
-    pub cache_write: f64,
-    pub output: f64,
-}
-
-/// List prices as of December 2026. MODEL_PRICE overrides them.
-pub fn list_price(model: &str) -> Option<Price> {
-    let (input, cache_read, output) = match model {
-        "claude-opus-5-6" | "claude-opus-5-5" => (4.0, 0.20, 20.0),
-        "claude-sonnet-5-6" | "claude-sonnet-5-5" => (2.0, 0.10, 10.0),
-        "claude-fable-5-2" => (8.0, 0.20, 40.0),
-        "claude-opus-5" | "claude-opus-4-8" => (5.0, 0.50, 25.0),
-        "claude-sonnet-5" => (2.0, 0.20, 10.0),
-        _ => return None,
-    };
-    Some(Price { input, cache_read, cache_write: input * 1.25, output })
-}
-
 fn var(name: &str) -> Option<String> {
     env::var(name).ok().filter(|v| !v.is_empty())
 }
@@ -84,23 +57,41 @@ fn need(name: &str) -> Result<String> {
     var(name).with_context(|| format!("{name} is not set"))
 }
 
+/// The provider and model in the environment variables, if any. Only used until there is one in the database.
+pub fn first_model() -> Result<Option<(Provider, Model)>> {
+    let Some(key) = var("ANTHROPIC_API_KEY") else { return Ok(None) };
+    let url: String = or("ANTHROPIC_BASE_URL", String::new())?;
+    let url = if url.trim_end_matches('/') == "https://api.anthropic.com" { String::new() } else { url };
+    let host = url.split('/').nth(2).unwrap_or("Anthropic").to_string();
+    let name: String = or("MODEL", "claude-opus-5-6".into())?;
+    let price = match var("MODEL_PRICE") {
+        Some(v) => {
+            let p: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let [input, cache_read, cache_write, output] = p[..] else {
+                bail!("MODEL_PRICE must be: input,cache_read,cache_write,output (USD per million tokens)");
+            };
+            Price { input, cache_read, cache_write, output }
+        }
+        None => list_price(&name).with_context(|| format!("no known price for {name}: set MODEL_PRICE"))?,
+    };
+    let provider = Provider { id: 0, name: host, url, key, enabled: true };
+    let model = Model {
+        id: 0,
+        provider_id: 0,
+        api_name: name.clone(),
+        name,
+        description: String::new(),
+        price,
+        effort: or("EFFORT", "medium".into())?,
+        context_limit: or("CONTEXT_LIMIT", 150_000)?,
+        enabled: true,
+        is_default: false,
+    };
+    Ok(Some((provider, model)))
+}
+
 impl Config {
     pub fn from_env() -> Result<Self> {
-        let model = or("MODEL", "claude-opus-5-6".to_string())?;
-        let price = match var("MODEL_PRICE") {
-            Some(v) => {
-                let p: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-                let [input, cache_read, cache_write, output] = p[..] else {
-                    bail!("MODEL_PRICE must be: input,cache_read,cache_write,output (USD per million tokens)");
-                };
-                Price { input, cache_read, cache_write, output }
-            }
-            None => list_price(&model).with_context(|| format!("no known price for {model}: set MODEL_PRICE"))?,
-        };
-        let effort = or("EFFORT", "medium".to_string())?;
-        if !["low", "medium", "high", "xhigh", "max"].contains(&effort.as_str()) {
-            bail!("EFFORT must be low, medium, high, xhigh or max");
-        }
         let password = need("HUB_PASSWORD")?;
         if password.len() < 16 {
             bail!("HUB_PASSWORD must have at least 16 characters");
@@ -119,10 +110,6 @@ impl Config {
             listen: or("LISTEN", "0.0.0.0:8080".into())?,
             public_url: need("PUBLIC_URL")?.trim_end_matches('/').into(),
             password,
-            model,
-            effort,
-            api_url: var("ANTHROPIC_BASE_URL"),
-            price,
             root_budget: or("ROOT_BUDGET", 20.0)?,
             agent_budget: or("AGENT_BUDGET", 5.0)?,
             agent_disk: or("AGENT_DISK", 10.0)?,
@@ -134,7 +121,6 @@ impl Config {
             max_runs: or("MAX_RUNS", 4)?,
             max_agents: or("MAX_AGENTS", 50)?,
             dream_runs: or("DREAM_RUNS", 20)?,
-            context_limit: or("CONTEXT_LIMIT", 150_000)?,
             retry_seconds: or("RETRY_SECONDS", 60)?,
             agent_prefix: or("AGENT_PREFIX", "agent".into())?,
             agent_image: or("AGENT_IMAGE", "agent-hub-agent".into())?,

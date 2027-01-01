@@ -3,7 +3,9 @@
 use crate::{
     Hub,
     db::{From, today},
-    docker, secrets,
+    docker,
+    models::{self, Model, Provider},
+    secrets,
 };
 use axum::{
     Json, Router,
@@ -52,6 +54,13 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/agents/{id}/start", post(start))
         .route("/agents/{id}/limits", post(limits))
         .route("/agents/{id}/secrets", post(secret))
+        .route("/agents/{id}/model", post(agent_model))
+        .route("/models", get(model_list).post(save_model))
+        .route("/models/{id}/default", post(default_model))
+        .route("/models/{id}/test", post(test_model))
+        .route("/models/{id}/delete", post(delete_model))
+        .route("/providers", post(save_provider))
+        .route("/providers/{id}/delete", post(delete_provider))
         .route("/runs/{id}", get(run))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
@@ -162,6 +171,7 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "messages": hub.db.agent_messages(id)?,
         "inboxes": hub.db.inboxes(id)?,
         "tasks": hub.db.tasks(Some(id))?,
+        "model": models::of(&hub, &hub.db.agent(id)?)?.map(|(m, _)| m.name),
         "secrets": secrets::get(&hub, id)?.into_keys().collect::<Vec<_>>(), // never the values
         "runs": hub.db.runs(id)?,
         "day": today(),
@@ -220,6 +230,78 @@ async fn secret(State(hub): S, Path(id): Path<i64>, Json(s): Json<Secret>) -> Re
     result.map_err(|e| Error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     let what = if s.value.is_some() { "stored a secret for you in" } else { "deleted your secret" };
     hub.post(From::Hub, Some(id), &format!("The human {what} ~/secrets/{}.", s.name), &[])?;
+    Ok(Json(json!({})))
+}
+
+// --- models ---
+
+fn bad(e: anyhow::Error) -> Error {
+    Error(StatusCode::BAD_REQUEST, format!("{e:#}"))
+}
+
+async fn model_list(State(hub): S) -> Reply {
+    let usage = hub.db.model_usage()?.into_iter().map(|(id, calls, cost, cached)| {
+        (id.to_string(), json!({"calls": calls, "cost": cost, "cached": cached}))
+    });
+    Ok(Json(json!({
+        "providers": hub.db.providers()?, // without their keys
+        "models": hub.db.models()?,
+        "usage": usage.collect::<serde_json::Map<_, _>>(),
+        "known": models::KNOWN.map(|(name, .., limit)| json!({"name": name, "price": models::list_price(name), "context_limit": limit})),
+    })))
+}
+
+async fn save_provider(State(hub): S, Json(mut p): Json<Provider>) -> Reply {
+    p.key = p.key.trim().into();
+    p.url = p.url.trim().trim_end_matches('/').trim_end_matches("/messages").trim_end_matches("/v1").into();
+    p.check().map_err(bad)?;
+    if p.id == 0 && p.key.is_empty() {
+        return Err(Error(StatusCode::BAD_REQUEST, "the API key is missing".into()));
+    }
+    let id = hub.db.save_provider(&p).map_err(bad)?;
+    hub.wake.notify_one();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn delete_provider(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    hub.db.delete_provider(id).map_err(bad)?;
+    Ok(Json(json!({})))
+}
+
+async fn save_model(State(hub): S, Json(m): Json<Model>) -> Reply {
+    m.check().map_err(bad)?;
+    let id = hub.db.save_model(&m).map_err(bad)?;
+    hub.wake.notify_one();
+    Ok(Json(json!({"id": id})))
+}
+
+async fn default_model(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    hub.db.set_default_model(id).map_err(bad)?;
+    hub.wake.notify_one();
+    Ok(Json(json!({})))
+}
+
+async fn delete_model(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    hub.db.delete_model(id).map_err(bad)?;
+    Ok(Json(json!({})))
+}
+
+async fn test_model(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    Ok(Json(json!({"result": models::test(&hub, id).await.map_err(bad)?})))
+}
+
+#[derive(Deserialize)]
+struct AgentModel {
+    /// None: the default one.
+    model_id: Option<i64>,
+}
+
+async fn agent_model(State(hub): S, Path(id): Path<i64>, Json(m): Json<AgentModel>) -> Reply {
+    if let Some(model) = m.model_id {
+        hub.db.model(model).map_err(bad)?;
+    }
+    hub.db.set_model(id, m.model_id)?;
+    hub.wake.notify_one();
     Ok(Json(json!({})))
 }
 
