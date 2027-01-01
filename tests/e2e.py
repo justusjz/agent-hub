@@ -306,8 +306,12 @@ def main():
     check("the default RAM limit", ram("worker") == 2 and agents()["worker"]["memory"] == 2)
     human(script([["configure_agent", {"name": "worker", "memory": 0.5}], post("worker", script([FINISH]))], [FINISH]))
     wait("a parent can change it in the running container", lambda: ram("worker") == 0.5)
-    killed = sh("docker", "exec", box("worker"), "bash", "-c", "head -c 1500m /dev/zero | tail | wc -c; echo ${PIPESTATUS[1]}")
-    check("a command that needs more is killed", killed.endswith("137"), killed)
+    # The kernel may also pick the shell around it, which then cannot tell how the command ended.
+    started = lambda: sh("docker", "inspect", "-f", "{{.State.Running}} {{.State.StartedAt}}", box("worker"))
+    before = started()
+    greedy = subprocess.run(["docker", "exec", box("worker"), "bash", "-c", "head -c 1500m /dev/zero | tail | wc -c; exit ${PIPESTATUS[1]}"], capture_output=True, text=True)
+    check("a command that needs more is killed", greedy.returncode == 137, str(greedy))
+    check("but not the container", before.startswith("true") and started() == before)
     wait("the change is over", lambda: "Your container has 0.5 GB of RAM" in seen())
     check("agents know their limit", "Your container has 0.5 GB of RAM" in seen())
     def limit(gb): return http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"memory": gb})[0]
