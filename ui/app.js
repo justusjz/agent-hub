@@ -1,5 +1,5 @@
 'use strict'
-// Views: #  #m<message>  #agents  #a<agent>  #r<run>  #models. All text goes through textContent.
+// Views: #  #m<message>  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
 
 const $ = id => document.getElementById(id)
 const main = $('main')
@@ -364,6 +364,8 @@ async function showAgent(id, agents) {
   const alive = a.state !== 'destroyed'
   const names = new Map(agents.map(a => [a.id, a.name]))
   names.set(id, d.agent.name)
+  const memory = d.notes.find(n => n.path === 'MEMORY.md')
+  const notes = d.notes.filter(n => n !== memory)
   const tile = (title, value, change, ...more) => div('tile', el('small', {}, title), el('b', {}, value), ...more, button('Change', change))
   return [
     div('head', el('h1', {}, ...crumbs(d.path, id, agents)), badge(a),
@@ -376,6 +378,10 @@ async function showAgent(id, agents) {
       tile('Disk', `${a.disk.toFixed(1)} of ${a.disk_limit} GB`, () => changeLimit(a, 'disk', 'Disk limit of ' + a.name, 'Above it, the agent and its container are stopped.', a.disk_limit), meter(a.disk, a.disk_limit)),
       tile('RAM limit', `${a.memory} GB`, () => changeLimit(a, 'memory', 'RAM limit of ' + a.name, 'Applies right away. If the agent is using more than that, some of its programs are killed.', a.memory))),
     section('Brief', null, markdown(d.agent.brief)),
+    alive && section('Memory', memory && link(fileLink(id, 'MEMORY.md'), 'Open'),
+      d.memory?.trim() ? div('excerpt', markdown(d.memory.slice(0, 5000))) : el('p', { className: 'dim' }, 'It has not written down anything yet.'),
+      memory?.size > d.memory_shown && el('p', { className: 'warn' }, `MEMORY.md has ${kb(memory.size)}, but the agent only sees the first ${kb(d.memory_shown)}.`),
+      notes.length > 0 && table(['Note', 'Size', 'Changed'], notes.map(n => el('tr', {}, cell(link(fileLink(id, n.path), n.path.slice(6))), cell(kb(n.size)), cell(time(n.changed_at)))))),
     alive && section('Secrets', button('Add secret', () => act(() => addSecret(id)), 'quiet'),
       d.secrets.length ? div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s, button('✕', () => {
         if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
@@ -386,6 +392,20 @@ async function showAgent(id, agents) {
       cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running')),
       cell(r.calls), cell(usd(r.cost))))) : el('p', { className: 'dim' }, 'It has not run yet.')),
     el('h2', { className: 'apart' }, 'Messages, newest first'), ...d.messages.map(m => message(m, names)),
+  ]
+}
+
+const fileLink = (id, path) => `#f${id}/${encodeURIComponent(path)}`
+const kb = bytes => bytes < 1000 ? bytes + ' bytes' : (bytes / 1000).toFixed(1) + ' KB'
+let plain = false // show files as they are instead of formatted
+
+async function showFile(id, file, agents) {
+  const { path, text } = await api(`/agents/${id}/file?path=${encodeURIComponent(file)}`)
+  return [
+    div('head', el('h1', {}, ...crumbs(path, 0, agents), el('span', { className: 'dim' }, ' / '), file),
+      button(plain ? 'Show formatted' : 'Show plain text', () => { plain = !plain; refresh(true) }, 'quiet')),
+    link('#a' + id, 'Show agent'),
+    plain ? el('pre', { className: 'whole' }, text) : el('section', { className: 'card' }, markdown(text)),
   ]
 }
 
@@ -418,11 +438,11 @@ async function show(force) {
     ready = true
     try { if (!(await api('/models')).models.length) location.hash = '#models' } catch { ready = false }
   }
-  const [, kind, id] = location.hash.match(/^#([a-z]*)(\d*)$/) || [, '', '']
+  const [, kind, id, file] = location.hash.match(/^#([a-z]*)(\d*)(?:\/(.+))?$/) || [, '', '']
   const isMessages = kind === '' || kind === 'm'
   const agents = await api('/agents')
   const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
-    : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
+    : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
   if (mine !== turn) return // the user has moved on
   if (offline) { offline = false; toast('Connected again') }
   $('composer').hidden = !isMessages

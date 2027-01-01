@@ -128,6 +128,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/models.rs` | Providers, models and how requests to them look |
 | `src/log.rs` | Log files |
 | `src/secrets.rs` | Storing secrets and hiding them from the model |
+| `src/notes.rs` | Showing an agent's memory and notes in the web UI |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
 | `src/web.rs`, `ui/` | Web UI and the URLs of inboxes |

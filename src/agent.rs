@@ -6,6 +6,7 @@ use crate::{
     docker,
     log::Log,
     models::{self, MAX_TOKENS, Model},
+    notes::MEMORY_SHOWN,
     secrets, tools,
 };
 use anthropic::{
@@ -129,8 +130,8 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
     let db = &hub.db;
     // Read inside the container: on the host, MEMORY.md could be a symlink to the hub's own files.
-    let script = "head -c 10M MEMORY.md 2>/dev/null | wc -c; head -c 30000 MEMORY.md 2>/dev/null";
-    let (out, _) = docker::bash(hub, me, script, 20).await?;
+    let script = format!("head -c 10M MEMORY.md 2>/dev/null | wc -c; head -c {MEMORY_SHOWN} MEMORY.md 2>/dev/null");
+    let (out, _) = docker::bash(hub, me, &script, 20).await?;
     let (size, memory) = out.split_once('\n').unwrap_or(("0", ""));
     let size: usize = size.trim().parse().unwrap_or(0);
     let mut s = format!("It is {}.\n\n", crate::time(crate::db::now()));
@@ -154,7 +155,7 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
     let memory = if memory.trim().is_empty() { "(empty)" } else { memory.trim_end() };
     s += &format!("\n<memory file=\"~/MEMORY.md\">\n{memory}\n</memory>\n");
     if size > 30_000 {
-        s += &format!("[hub] MEMORY.md has {size} bytes, but you only see the first 30000. Move details to ~/notes/ now.\n");
+        s += &format!("[hub] MEMORY.md has {size} bytes, but you only see the first {MEMORY_SHOWN}. Move details to ~/notes/ now.\n");
     }
     s += &format!("\n<models>\n{}\n</models>\n", models::list(hub)?);
     let children = tools::overview(hub, me.id)?;

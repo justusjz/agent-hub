@@ -5,7 +5,7 @@ use crate::{
     db::{From, today},
     docker,
     models::{self, Model, Provider},
-    secrets,
+    notes, secrets,
 };
 use axum::{
     Json, Router,
@@ -54,6 +54,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/agents/{id}/start", post(start))
         .route("/agents/{id}/limits", post(limits))
         .route("/agents/{id}/secrets", post(secret))
+        .route("/agents/{id}/file", get(note))
         .route("/agents/{id}/model", post(agent_model))
         .route("/models", get(model_list).post(save_model))
         .route("/models/{id}/default", post(default_model))
@@ -176,9 +177,21 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
         "tasks": hub.db.tasks(Some(id))?,
         "model": models::of(&hub, &hub.db.agent(id)?)?.map(|(m, _)| m.name),
         "secrets": secrets::get(&hub, id)?.into_keys().collect::<Vec<_>>(), // never the values
+        "notes": notes::list(&hub, id)?,
+        "memory": notes::read(&hub, id, "MEMORY.md").ok(),
+        "memory_shown": notes::MEMORY_SHOWN,
         "runs": hub.db.runs(id)?,
         "day": today(),
     })))
+}
+
+#[derive(Deserialize)]
+struct File {
+    path: String,
+}
+
+async fn note(State(hub): S, Path(id): Path<i64>, Query(f): Query<File>) -> Reply {
+    Ok(Json(json!({"path": hub.db.path(id)?.join("/"), "text": notes::read(&hub, id, &f.path).map_err(bad)?})))
 }
 
 async fn run(State(hub): S, Path(id): Path<i64>) -> Reply {

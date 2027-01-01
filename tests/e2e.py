@@ -175,6 +175,10 @@ def main():
     wait("root inspects the worker", lambda: "Read-only file system" in outputs("root"))
     out = outputs("root")
     check("reading its files", "the answer is 42" in out)
+    check("the human sees its memory", "the answer is 42" in details("worker")["memory"] and "notes/a" in [n["path"] for n in details("worker")["notes"]])
+    def file(name, path): return http(f"{HUB}/api/agents/{agents()[name]['id']}/file?path={path}")
+    check("and its notes, but nothing else", file("worker", "notes/a")[1]["text"] == "hi\n" and file("worker", "secret")[0] == file("worker", "notes/../secret")[0] == 400)
+    check("no links out of its home", details("evil")["memory"] is None and file("evil", "MEMORY.md")[0] == file("evil", "notes/etc/passwd")[0] == 400)
     check("running commands in descendants", "worker\n/home/agent" in out and "grandchild" in out and "no child named" in out)
     check("overview and search", "doomed/grandchild: " in out and 'from="worker"' in out)
 

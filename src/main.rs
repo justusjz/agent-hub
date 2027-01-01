@@ -7,6 +7,7 @@ mod disk;
 mod docker;
 mod log;
 mod models;
+mod notes;
 mod secrets;
 mod task;
 mod tools;
