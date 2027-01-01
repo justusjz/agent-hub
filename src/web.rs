@@ -2,7 +2,7 @@
 
 use crate::{
     Hub,
-    db::{From, today},
+    db::{From, Message, today},
     docker, files, images,
     models::{self, Model, Provider},
     notes, secrets, voice,
@@ -51,6 +51,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/images/{name}", get(image))
         .route("/uploads", post(upload))
         .route("/files/{id}/{name}", get(download))
+        .route("/messages/{id}", get(message))
         .route("/messages/{id}/done", post(done))
         .route("/agents", get(agents))
         .route("/agents/{id}", get(agent))
@@ -143,14 +144,35 @@ async fn auth(State(hub): S, headers: HeaderMap, request: Request, next: Next) -
 
 #[derive(Deserialize)]
 struct Page {
-    before: Option<i64>,
     /// Only unfinished messages.
     #[serde(default)]
     open: bool,
 }
 
 async fn messages(State(hub): S, Query(page): Query<Page>) -> Reply {
-    Ok(Json(json!(hub.db.human_messages(page.before.unwrap_or(i64::MAX), 100, page.open)?)))
+    // Nothing that is open may be missing, or the human would never hear of it.
+    let found = hub.db.human_messages(if page.open { 1000 } else { 100 }, page.open)?;
+    Ok(Json(json!(found.iter().map(|m| with_about(&hub, m)).collect::<Result<Vec<_>, _>>()?)))
+}
+
+/// With the beginning of what it refers to, because the human does not see the conversation.
+fn with_about(hub: &Hub, m: &Message) -> anyhow::Result<Value> {
+    let mut about = vec![];
+    for &r in &m.refs {
+        // Root may also refer to messages of its children, which would not mean anything to the human.
+        if let Some(x) = hub.db.message(r)?.filter(|x| x.is_to_human() || x.via.as_deref().is_some_and(|v| v.starts_with("human"))) {
+            about.push(json!({"id": r, "mine": !x.is_to_human(), "text": x.body.chars().take(300).collect::<String>()}));
+        }
+    }
+    let mut v = json!(m);
+    v["about"] = about.into();
+    Ok(v)
+}
+
+/// Any message, also between agents.
+async fn message(State(hub): S, Path(id): Path<i64>) -> Reply {
+    let found = hub.db.message(id)?.ok_or_else(|| Error(StatusCode::NOT_FOUND, format!("there is no message #{id}")))?;
+    Ok(Json(with_about(&hub, &found)?))
 }
 
 #[derive(Deserialize)]
@@ -195,7 +217,7 @@ async fn post_message(State(hub): S, Json(m): Json<NewMessage>) -> Reply {
     let images = images::store(&hub, Some(root.id), pictures).await.map_err(bad)?;
     let files = files::uploaded(&hub, m.files).await.map_err(bad)?;
     files::deliver(&hub, Some(root.id), &files).await?;
-    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images, &files)?;
+    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images, &files, None)?;
     // Answering a message finishes it.
     for r in m.refs {
         hub.db.finish(None, r)?;
@@ -214,7 +236,14 @@ async fn image(State(hub): S, Path(name): Path<String>) -> Result<Response, Erro
 }
 
 async fn done(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
+    let open = hub.db.message(id)?.filter(|m| m.is_to_human() && m.handled_at.is_none());
     hub.db.finish(None, id)?;
+    // Root may be waiting for the answer. News can go without a word.
+    if let (Some(Message { question: Some(_), body, .. }), Some(root)) = (open, hub.db.root()?) {
+        let start: String = body.chars().take(1500).collect();
+        let text = format!("The human dropped your question #{id} without an answer. Don't ask again unless something changed. It was: {start}");
+        hub.post(From::Hub, Some(root.id), &text, &[id])?;
+    }
     Ok(Json(json!({})))
 }
 
@@ -439,7 +468,7 @@ struct Offer {
     sdp: String,
 }
 
-/// The human's calls, for the chat.
+/// The human's calls with root.
 async fn calls(State(hub): S) -> Reply {
     Ok(Json(json!(hub.db.human_calls()?)))
 }

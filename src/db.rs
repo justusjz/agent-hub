@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, Row, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Mutex};
 
 pub struct Db(Mutex<Connection>);
@@ -41,11 +41,43 @@ pub struct Message {
     /// File names, see images.rs.
     pub images: Vec<String>,
     pub files: Vec<Shared>,
+    /// Only in messages to the human.
+    pub question: Option<Question>,
     /// The recipient has not seen it before.
     #[serde(skip)]
     pub new: bool,
     pub created_at: i64,
     pub handled_at: Option<i64>,
+}
+
+/// What makes a message a question, which waits for the human until it is answered or dropped.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// Answers to choose from. The human can always write something else.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// More than one of them can be chosen.
+    #[serde(default)]
+    pub multiple: bool,
+    /// Shown before all others.
+    #[serde(default)]
+    pub urgent: bool,
+}
+
+impl Message {
+    /// The body, with the answers to choose from, for everyone who does not see them as buttons.
+    pub fn text(&self) -> String {
+        with_options(&self.body, self.question.as_ref())
+    }
+
+    pub fn is_to_human(&self) -> bool {
+        self.to_id.is_none() && self.to_url.is_none()
+    }
+}
+
+pub fn with_options(body: &str, question: Option<&Question>) -> String {
+    let options = question.iter().flat_map(|q| &q.options).map(|o| format!("\n- {o}"));
+    body.to_string() + &options.collect::<String>()
 }
 
 /// Who a message comes from.
@@ -106,7 +138,7 @@ pub fn today() -> i64 {
 }
 
 const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id, memory_limit";
-const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url, images, delivered_at IS NULL, files";
+const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url, images, delivered_at IS NULL, files, question";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
     SELECT ?1 UNION ALL SELECT a.id FROM agents a JOIN tree ON a.parent_id = tree.id)";
@@ -141,6 +173,7 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         images: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
         new: r.get(10)?,
         files: serde_json::from_str(&r.get::<_, String>(11)?).unwrap_or_default(),
+        question: r.get::<_, Option<String>>(12)?.map(|q| serde_json::from_str(&q).unwrap_or_default()),
     })
 }
 
@@ -223,6 +256,9 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "files")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN files TEXT NOT NULL DEFAULT '[]'")?;
+    }
+    if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "question")? {
+        db.execute_batch("ALTER TABLE messages ADD COLUMN question TEXT")?;
     }
     if db.table_exists(None, "voice_lines")? && !db.column_exists(None, "voice_lines", "voice")? {
         db.execute_batch("ALTER TABLE voice_lines ADD COLUMN voice TEXT NOT NULL DEFAULT ''")?;
@@ -551,7 +587,17 @@ impl Db {
 
     // --- messages ---
 
-    pub fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String], files: &[Shared]) -> Result<i64> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn post(
+        &self,
+        from: From,
+        to: Option<i64>,
+        body: &str,
+        refs: &[i64],
+        images: &[String],
+        files: &[Shared],
+        question: Option<&Question>,
+    ) -> Result<i64> {
         let (from_id, via) = match from {
             From::Agent(id) => (Some(id), None),
             From::Human => (None, Some("human".to_string())),
@@ -563,8 +609,10 @@ impl Db {
         };
         let db = self.0.lock().unwrap();
         db.execute(
-            "INSERT INTO messages (from_id, via, to_id, body, refs, images, created_at, files) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![from_id, via, to, body, serde_json::to_string(refs)?, serde_json::to_string(images)?, now(), serde_json::to_string(files)?],
+            "INSERT INTO messages (from_id, via, to_id, body, refs, images, created_at, files, question)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![from_id, via, to, body, serde_json::to_string(refs)?, serde_json::to_string(images)?, now(), serde_json::to_string(files)?,
+                question.map(serde_json::to_string).transpose()?],
         )?;
         Ok(db.last_insert_rowid())
     }
@@ -626,13 +674,17 @@ impl Db {
         self.query(&sql, params![agent, text, serde_json::to_string(ids)?, limit], message)
     }
 
+    pub fn message(&self, id: i64) -> Result<Option<Message>> {
+        Ok(self.query(&format!("SELECT {MESSAGE} FROM messages WHERE id = ?1"), [id], message)?.pop())
+    }
+
     /// The conversation between the human and the root agent, newest first. Or only what is unfinished in it.
-    pub fn human_messages(&self, before: i64, limit: i64, open: bool) -> Result<Vec<Message>> {
+    pub fn human_messages(&self, limit: i64, open: bool) -> Result<Vec<Message>> {
         let sql = format!(
-            "SELECT {MESSAGE} FROM messages WHERE ((to_id IS NULL AND to_url IS NULL) OR via = 'human') AND id < ?1
-             AND (handled_at IS NULL OR NOT ?3) ORDER BY id DESC LIMIT ?2"
+            "SELECT {MESSAGE} FROM messages WHERE ((to_id IS NULL AND to_url IS NULL) OR via = 'human')
+             AND (handled_at IS NULL OR NOT ?2) ORDER BY id DESC LIMIT ?1"
         );
-        self.query(&sql, params![before, limit, open], message)
+        self.query(&sql, params![limit, open], message)
     }
 
     /// What the human has neither answered nor marked as done, oldest first.
@@ -909,8 +961,8 @@ mod tests {
     fn new_messages_wake_and_open_ones_do_not() {
         let (db, root, child, _) = db();
         assert!(runnable(&db).is_empty());
-        let m = db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
-        db.post(From::Human, Some(root), "hi", &[], &[], &[]).unwrap();
+        let m = db.post(From::Agent(root), Some(child), "hi", &[], &[], &[], None).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[], &[], None).unwrap();
         assert_eq!(runnable(&db), [root, child]);
 
         assert_eq!(db.deliver(child, false).unwrap().len(), 1);
@@ -927,7 +979,7 @@ mod tests {
     fn a_long_queue_is_delivered_in_parts() {
         let (db, root, ..) = db();
         for i in 0..70 {
-            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[], &[], &[]).unwrap();
+            db.post(From::Inbox { name: "x".into(), sender: None }, Some(root), &i.to_string(), &[], &[], &[], None).unwrap();
         }
         assert_eq!(db.deliver(root, false).unwrap().len(), 50);
         assert_eq!(db.deliver(root, true).unwrap().len(), 20);
@@ -937,7 +989,7 @@ mod tests {
     #[test]
     fn retry_and_stop() {
         let (db, _, child, _) = db();
-        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[], &[], &[]).unwrap();
+        db.post(From::Inbox { name: "x".into(), sender: None }, Some(child), "hi", &[], &[], &[], None).unwrap();
         db.retry(child, now() + 100, 1).unwrap();
         assert!(runnable(&db).is_empty()); // waits even though there is a new message
         db.stop(child).unwrap();
@@ -971,7 +1023,7 @@ mod tests {
     fn destroying_frees_the_name() {
         let (db, root, child, grandchild) = db();
         db.create_inbox(&inbox(grandchild)).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[], None).unwrap();
         db.destroy(child).unwrap();
         assert!(db.child(root, "child").is_err());
         assert_eq!(db.agent(grandchild).unwrap().state, "destroyed");
@@ -987,8 +1039,8 @@ mod tests {
     #[test]
     fn search_is_limited_to_own_messages() {
         let (db, root, child, grandchild) = db();
-        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[], &[], &[]).unwrap();
-        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a], &[], &[]).unwrap();
+        let a = db.post(From::Agent(root), Some(child), "Deploy the thing", &[], &[], &[], None).unwrap();
+        let b = db.post(From::Agent(child), Some(grandchild), "deploy it", &[a], &[], &[], None).unwrap();
         let ids = |v: Vec<Message>| v.iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(db.search(child, "deploy", &[], 10).unwrap()), [b, a]);
         assert_eq!(ids(db.search(root, "deploy", &[], 10).unwrap()), [a]);
@@ -999,16 +1051,28 @@ mod tests {
     #[test]
     fn unanswered_messages() {
         let (db, root, child, _) = db();
-        let first = db.post(From::Agent(root), None, "a question", &[], &[], &[]).unwrap();
-        let second = db.post(From::Hub, None, "a problem", &[], &[], &[]).unwrap();
-        db.post(From::Human, Some(root), "hi", &[], &[], &[]).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
+        let first = db.post(From::Agent(root), None, "a question", &[], &[], &[], None).unwrap();
+        let second = db.post(From::Hub, None, "a problem", &[], &[], &[], None).unwrap();
+        db.post(From::Human, Some(root), "hi", &[], &[], &[], None).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[], None).unwrap();
         db.post_outside(root, "call:1", "hi", &[]).unwrap();
         let ids = || db.unanswered().unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(), [first, second]);
         assert!(db.finish(None, first).unwrap());
         assert_eq!(ids(), [second]);
         assert!(db.human_calls().unwrap().is_empty());
+    }
+
+    #[test]
+    fn questions_keep_their_options() {
+        let (db, root, ..) = db();
+        let q = Question { options: vec!["Yes".into(), "No".into()], multiple: false, urgent: true };
+        let asked = db.post(From::Agent(root), None, "Ship it?", &[], &[], &[], Some(&q)).unwrap();
+        let news = db.post(From::Agent(root), None, "Shipped.", &[], &[], &[], None).unwrap();
+        let m = db.message(asked).unwrap().unwrap();
+        assert_eq!((m.text().as_str(), m.question), ("Ship it?\n- Yes\n- No", Some(q)));
+        assert!(db.message(news).unwrap().unwrap().question.is_none() && db.message(99).unwrap().is_none());
+        assert_eq!(serde_json::from_str::<Question>("{}").unwrap(), Question::default());
     }
 
     #[test]
@@ -1025,7 +1089,7 @@ mod tests {
         let (db, root, child, _) = db();
         let id = db.post_outside(child, "https://other/inbox/x", "hi", &[]).unwrap();
         assert!(db.outbox().unwrap().is_empty()); // not for the human
-        assert!(db.human_messages(i64::MAX, 10, false).unwrap().is_empty());
+        assert!(db.human_messages(10, false).unwrap().is_empty());
         assert_eq!(db.search(child, "", &[id], 1).unwrap().len(), 1);
         assert!(db.search(root, "", &[id], 1).unwrap().is_empty());
     }
@@ -1038,7 +1102,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("question TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -1060,7 +1124,7 @@ mod tests {
             assert_eq!(db.search(1, "", &[1], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
             let spoken = &db.search(1, "", &[2], 1).unwrap()[0];
             assert_eq!((spoken.via.as_deref(), spoken.body.as_str()), (Some("human in call:12"), "Human: [hm]"));
-            assert!(db.human_messages(i64::MAX, 10, false).unwrap().is_empty());
+            assert!(db.human_messages(10, false).unwrap().is_empty());
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -1072,8 +1136,8 @@ mod tests {
         db.create_task(root, child, "true").unwrap();
         assert_eq!(db.tasks(Some(child)).unwrap().len(), 1);
         assert!(db.delete_task(task).unwrap() && !db.delete_task(task).unwrap());
-        db.post(From::Task(task), Some(child), "done", &[], &[], &[]).unwrap();
-        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[]).unwrap();
+        db.post(From::Task(task), Some(child), "done", &[], &[], &[], None).unwrap();
+        db.post(From::Agent(root), Some(child), "hi", &[], &[], &[], None).unwrap();
         db.finish_task_messages(child).unwrap();
         assert_eq!(db.undelivered(child).unwrap(), 2); // not seen yet
         db.deliver(child, true).unwrap();

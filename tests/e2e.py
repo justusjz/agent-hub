@@ -398,7 +398,7 @@ def main():
     human(script([post(f"call:{reply['id']}", "The build is green.", [asked]), post("parent", "A list of builds."), FINISH]))
     wait("the answer is read out, also after the connection broke", lambda: any("The build is green." in t for t in spoken(live()[0])))
     check("as the answer to this request", any(c.get("delegation_id") == "item_3000" for c in live()[0]["commands"]))
-    wait("what root writes meanwhile is announced", lambda: any("New in the written chat" in t and "A list of builds." in t for t in spoken(live()[0])))
+    wait("what root writes meanwhile is announced", lambda: any("New on the human's screen" in t and "A list of builds." in t for t in spoken(live()[0])))
     wait("root learns what it missed", lambda: any("with the human is over" in m["body"] and "You don't have this part yet:\nHuman: Remember the milk." in m["body"] and "Hello" not in m["body"] for m in details("root")["messages"]))
     check("the call is billed", root_call()["seconds"] == 120 and root_call()["cost"] == 1 and root_call()["ended_at"])
 
@@ -417,7 +417,7 @@ def main():
     check("and what was said last time", "The end of the last call, just now" in config()["instructions"] and "Agent: The build is green." in config()["instructions"])
     human(script([["finish_messages", {"ids": [question]}], FINISH]))
     wait("root marks what was answered in a call", lambda: told("Shall I order milk?")["handled_at"])
-    check("it knows which ones are", re.search(rf"<unanswered-by-the-human>.*#{question} [^#]*: Shall I order milk", seen()))
+    check("it knows which ones are", re.search(rf"<unanswered-by-the-human>.*#{question} news, [^#]*: Shall I order milk", seen()))
 
     human(script([post("worker", script([["finish_messages", {"ids": [told("A list of builds.")["id"]]}], FINISH]))], [FINISH]))
     wait("other agents cannot do that", lambda: "these are not messages to you" in outputs("worker"))
@@ -482,6 +482,30 @@ def main():
     check("unanswered messages", one in [m["id"] for m in opened()] and all(m["handled_at"] is None for m in opened()))
     http(f"{HUB}/api/messages/{one}/done", {})
     check("without those that are done", one not in [m["id"] for m in opened()] and told("a picture for you"))
+
+    # Questions
+    ask = lambda body, **question: ["post_message", {"to": "parent", "body": body, "question": question}]
+    human(script([ask("Which colour?", options=["Red", "Blue"]), ask("Which day?", urgent=True), ask("Drop me?"), ask("Too many?", options=["x"] * 9), ask("Empty?", options=[" "])],
+                 [post("worker", script([ask("May I?")], [FINISH])), FINISH]))
+    day = wait("root asks the human", lambda: told("Drop me?") and told("Which day?"))
+    check("with answers to choose from", told("Which colour?")["question"] == {"options": ["Red", "Blue"], "multiple": False, "urgent": False} and day["question"]["urgent"])
+    wait("but not with bad ones", lambda: "up to 8 options" in outputs("root") and "every option needs" in outputs("root") and not told("Too many?"))
+    wait("other agents cannot ask the human", lambda: "only root can use `question`" in outputs("worker"))
+    auth = {"authorization": "Basic " + base64.b64encode(f"hub:{PASSWORD}".encode()).decode()}
+    wait("the notification has them too", lambda: "Which colour?\\n- Red\\n- Blue" in str(http(NTFY + "/ntfy-hub/json?poll=1", headers=auth)[1]))
+    colour = told("Which colour?")["id"]
+    reply = human("Blue", [colour])
+    wait("root sees the question again with the answer", lambda: f"\\nBlue\\n[#{colour}, which this refers to, was: Which colour?\\n- Red\\n- Blue]" in seen())
+    check("so does the human", http(f"{HUB}/api/messages/{reply}")[1]["about"] == [{"id": colour, "mine": False, "text": "Which colour?"}])
+    check("the other question is still open", {m["id"] for m in opened() if m["question"]} >= {day["id"]} and colour not in [m["id"] for m in opened()])
+    dropped = told("Drop me?")["id"]
+    for _ in range(2):
+        http(f"{HUB}/api/messages/{dropped}/done", {})
+    wait("root learns that one was dropped", lambda: f"The human dropped your question #{dropped} without an answer" in seen())
+    check("only once", sum(f"dropped your question #{dropped}" in m["body"] for m in details("root")["messages"]) == 1)
+    human(script([["finish_messages", {"ids": [day["id"]]}], FINISH]))
+    wait("root can take a question back", lambda: day["id"] not in [m["id"] for m in opened()])
+    check("there is no message 99999", http(HUB + "/api/messages/99999")[0] == 404)
 
     # Only what an agent posts is sent. The scripted model always ends with the text "ok".
     human(script([post("parent", "posted answer"), FINISH]))

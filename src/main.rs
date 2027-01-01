@@ -19,7 +19,7 @@ mod web;
 use agent::Outcome;
 use anyhow::Result;
 use config::Config;
-use db::{Agent, Db, From, Inbox, Message, now, today};
+use db::{Agent, Db, From, Inbox, Message, Question, now, today};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -123,11 +123,21 @@ async fn main() -> Result<()> {
 impl Hub {
     /// The only way to wake an agent.
     fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
-        self.post_with(from, to, body, refs, &[], &[])
+        self.post_with(from, to, body, refs, &[], &[], None)
     }
 
     /// With images and files that `images::store` and `files::deliver` prepared for this recipient.
-    fn post_with(&self, from: From, to: Option<i64>, body: &str, refs: &[i64], images: &[String], files: &[files::Shared]) -> Result<i64> {
+    #[allow(clippy::too_many_arguments)]
+    fn post_with(
+        &self,
+        from: From,
+        to: Option<i64>,
+        body: &str,
+        refs: &[i64],
+        images: &[String],
+        files: &[files::Shared],
+        question: Option<&Question>,
+    ) -> Result<i64> {
         // Its parent (or the human) can start a stopped agent, an inbox cannot.
         let from_above = match (&from, to) {
             (From::Human | From::HumanCall(_), _) => true,
@@ -135,9 +145,9 @@ impl Hub {
             _ => false,
         };
         if to.is_none() {
-            voice::announce(self, &from, body, images.len() + files.len());
+            voice::announce(self, &from, &db::with_options(body, question), images.len() + files.len());
         }
-        let id = self.db.post(from, to, body, refs, images, files)?;
+        let id = self.db.post(from, to, body, refs, images, files, question)?;
         match to {
             Some(to) => {
                 if from_above {
@@ -384,17 +394,19 @@ impl Hub {
             _ => "\n[with files, see the web UI]",
         };
         let request = if let Some(url) = &self.cfg.parent_url {
-            self.http.post(url).body(with_numbers(m.id, &m.refs, &m.body) + images)
+            self.http.post(url).body(with_numbers(m.id, &m.refs, &m.text()) + images)
         } else if let Some(n) = &self.cfg.ntfy {
-            let mut text: String = m.body.chars().take(1000).collect();
-            if text.len() < m.body.len() {
+            let body = m.text();
+            let mut text: String = body.chars().take(1000).collect();
+            if text.len() < body.len() {
                 text += " ...";
             }
             text += images;
             let from = m.via.as_deref().unwrap_or("root");
             self.http.post(&n.url).basic_auth(&n.user, Some(&n.password)).json(&serde_json::json!({
                 "topic": n.topic,
-                "title": format!("#{} from {from}", m.id),
+                "title": if m.question.is_some() { format!("{from} asks") } else { format!("News from {from}") },
+                "priority": if m.question.as_ref().is_some_and(|q| q.urgent) { 4 } else { 3 },
                 "message": text,
                 "click": format!("{}/#m{}", self.cfg.public_url, m.id),
             }))
@@ -432,9 +444,19 @@ impl Hub {
         let refs = m.refs.iter().map(|r| format!("#{r}")).collect::<Vec<_>>().join(" ");
         let refs = if refs.is_empty() { refs } else { format!(" refs=\"{refs}\"") };
         // The body must not be able to end this message and fake another one.
-        let mut body: String = m.body.chars().take(50_000).collect();
-        if body.len() < m.body.len() {
+        let whole = m.text();
+        let mut body: String = whole.chars().take(50_000).collect();
+        if body.len() < whole.len() {
             body += "\n[cut off]";
+        }
+        // An answer like "yes" says nothing to an agent that does not remember what it asked.
+        if m.via.as_deref() == Some("human") {
+            for &r in &m.refs {
+                if let Some(about) = self.db.message(r)?.filter(Message::is_to_human) {
+                    let start: String = about.text().chars().take(1500).collect();
+                    body += &format!("\n[#{r}, which this refers to, was: {start}]");
+                }
+            }
         }
         let mut body = body.replace("<message", "&lt;message").replace("</message", "&lt;/message");
         for name in &m.images {

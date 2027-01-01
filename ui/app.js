@@ -1,5 +1,5 @@
 'use strict'
-// Views: #  #m<message>  #open  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
+// Views: #  #m<message>  #c<call>  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
 
 const $ = id => document.getElementById(id)
 const main = $('main')
@@ -57,10 +57,11 @@ async function act(f) {
 }
 
 function login(failed) {
-  $('composer').hidden = $('today').hidden = $('waiting').hidden = true
+  $('composer').hidden = $('today').hidden = true
   document.body.classList.add('out')
   if (main.querySelector('.login') && !failed) return
   const password = el('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password', ariaLabel: 'Password' })
+  wasHome = false
   main.replaceChildren(el('form', {
     className: 'login card',
     onsubmit: e => { e.preventDefault(); act(async () => { await api('/login', { password: password.value }); document.body.classList.remove('out') }) },
@@ -125,27 +126,29 @@ function inline(text) {
 
 // --- messages ---
 
-let messages = new Map() // everything loaded so far, by id
-let replyTo = new Set()
+let replyTo = new Map() // what the next message refers to: how it begins, by id
+
+/// The beginning of a message on one line, without its formatting.
+const begin = (text, length = 60) => { const line = text.replace(/\*\*|`|^#+ /gm, '').replace(/\s+/g, ' ').trim(); return line.length > length ? line.slice(0, length) + ' …' : line }
 
 function showRefs() {
-  $('refs').replaceChildren(...[...replyTo].map(id =>
-    el('span', { className: 'chip' }, 'Reply to #' + id, button('✕', () => { replyTo.delete(id); showRefs() }))))
+  $('refs').replaceChildren(...[...replyTo].map(([id, text]) =>
+    el('span', { className: 'chip', title: '#' + id }, el('span', { className: 'cut' }, 'About: ' + text), button('✕', () => { replyTo.delete(id); showRefs() }))))
 }
 
-function message(m, names) {
+/// Writes about a message in the big box, which can also send files.
+function replyBelow(m, text = '') {
+  replyTo.set(m.id, begin(m.body || 'files'))
+  showRefs()
+  if (text) $('body').value = [$('body').value, text].filter(Boolean).join('\n')
+  grow()
+  $('body').focus()
+}
+
+/// The text, images and files of a message.
+function content(m) {
   const mine = m.via === 'human'
-  const agent = id => names?.get(id) || (names ? 'agent ' + id : 'root')
-  const from = mine ? 'you' : m.from_id ? agent(m.from_id) : m.via
-  const inbox = m.from_id && m.via ? ` (${m.via})` : ''
-  const to = names && (m.to_url || (m.to_id ? agent(m.to_id) : 'human') + inbox)
-  const open = !m.handled_at
-  const waiting = open && !mine && !names
-  return el('article', { id: 'm' + m.id, className: `message ${mine ? 'mine' : ''} ${waiting ? 'open' : ''}` },
-    div('meta',
-      el('b', {}, to ? `${from} → ${to}` : from),
-      ...m.refs.map(r => link('#m' + r, `↩ #${r}`)),
-      names && open && el('span', { className: 'chip' }, 'open')),
+  return [
     m.body && (mine ? div('text', m.body) : markdown(m.body)),
     m.images.length > 0 && div('images', ...m.images.map(name => {
       const src = '/api/images/' + name
@@ -156,93 +159,139 @@ function message(m, names) {
       // What you sent is a tar file, and what you get is a zip file.
       return f.kept ? el('a', { className: 'chip file', download: '', href: `/api/files/${f.id}/${encodeURIComponent(f.name + (f.folder ? mine ? '.tar' : '.zip' : ''))}` }, ...parts) : el('span', { className: 'chip file' }, ...parts)
     })),
-    div('meta foot',
-      link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, names ? time(m.created_at) : clock(m.created_at)),
-      mine && !names && el('span', {}, open ? 'not finished yet' : '✓ finished'),
-      !names && !mine && el('span', { className: 'actions' },
-        waiting && button('Done', () => act(() => done(m.id))),
-        button('Reply', () => { replyTo.add(m.id); showRefs(); $('body').focus() }))))
-}
-
-let transcripts = new Map() // of the calls that are unfolded, by id
-
-/// One line for a whole call, which unfolds to what was said.
-function callEntry(c) {
-  const text = transcripts.get(c.id)
-  const minutes = Math.round((c.ended_at - c.started_at) / 60)
-  const length = !c.ended_at ? 'in progress' : minutes < 1 ? 'less than a minute' : minutes === 1 ? '1 minute' : `${minutes} minutes`
-  const names = { Human: 'you', Voice: 'voice', Agent: 'root to the voice', 'Agent, silently': 'root to the voice, silently' }
-  const toggle = el('button', { type: 'button', onclick: () => act(async () => { if (!transcripts.delete(c.id)) await loadTranscript(c) }) },
-    el('b', {}, 'You called root'), el('span', {}, length), el('span', { title: time(c.started_at) }, clock(c.started_at)), el('span', { className: 'fold' }, text === undefined ? 'Show' : 'Hide'))
-  toggle.setAttribute('aria-expanded', text !== undefined)
-  return el('article', { id: 'c' + c.id, className: 'call' }, toggle, text !== undefined && div('said',
-    ...text.split('\n').map(l => l.match(/^\[([\d:]+)\] (Human|Voice|Agent, silently|Agent): (.*)$/) || l && [l, '', '', l]).filter(Boolean).map(([, at, who, said]) =>
-      el('p', { className: who.startsWith('Agent') ? 'dim' : '' }, el('b', { title: at }, names[who] || ''), ' ', said)),
-    !text && el('p', { className: 'dim' }, 'Nobody said anything.')))
-}
-
-async function loadTranscript(c) {
-  transcripts.set(c.id, (await api('/calls/' + c.id)).text)
-}
-
-let endedCalls = new Set() // whose transcript is complete
-
-async function showMessages(target, agents) {
-  const [page, calls] = await Promise.all([api('/messages'), api('/calls')])
-  for (const m of page) messages.set(m.id, m)
-  for (const c of calls) {
-    if (transcripts.has(c.id) && !endedCalls.has(c.id)) await loadTranscript(c)
-    if (transcripts.has(c.id) && c.ended_at) endedCalls.add(c.id)
-  }
-  // Follow links to messages that are further back.
-  while (target && !messages.has(target) && Math.min(...messages.keys()) > target) if (!await older()) break
-  const list = [...messages.values()].sort((a, b) => a.id - b.id)
-  const more = list.length >= 100 && button('Show older messages', () => act(older), 'older')
-  const root = agents.find(a => a.parent_id === null)
-  const working = root?.running && div('working', el('i'), el('i'), el('i'), el('span', {}, 'root is working'))
-  if (!list.length && !calls.length) return [div('empty', el('h1', {}, 'What should your agents do?'),
-    el('p', {}, 'Write to root, the agent at the top. It creates others for whatever you need and keeps you informed.')), working]
-  const out = [more]
-  let last
-  const add = (at, entry) => {
-    if (day(at) !== last) out.push(div('day', last = day(at)))
-    out.push(entry)
-  }
-  // Calls from before the oldest message that is loaded come with the older ones.
-  const left = calls.filter(c => !more || c.started_at >= list[0].created_at).reverse()
-  const addCalls = until => { while (left.length && left[0].started_at < until) { const c = left.shift(); add(c.started_at, callEntry(c)) } }
-  for (const m of list) {
-    addCalls(m.created_at)
-    add(m.created_at, message(m))
-  }
-  addCalls(Infinity)
-  return [...out, working]
-}
-
-async function done(id) {
-  await api(`/messages/${id}/done`, {})
-  if (messages.has(id)) messages.get(id).handled_at = 1 // it may be too old to be loaded again
-}
-
-/// Oldest first, because those have been waiting for the longest time.
-function showOpen(open) {
-  const [mine, theirs] = [open.filter(m => m.via === 'human'), open.filter(m => m.via !== 'human')]
-  return [
-    div('head', el('h1', {}, 'Unanswered'), el('span', { className: 'dim' }, 'A reply or Done removes a message from this list.'),
-      theirs.length > 1 && button('Mark all as done', () => {
-        if (confirm(`Mark ${theirs.length} messages as done?`)) act(async () => { for (const m of theirs) await done(m.id) })
-      }, 'quiet')),
-    !theirs.length && el('p', { className: 'dim' }, 'Nothing is waiting for you.'),
-    ...theirs.map(m => message(m)),
-    mine.length > 0 && el('h2', { className: 'apart' }, 'Not finished by root yet'),
-    ...mine.map(m => message(m)),
   ]
 }
 
-async function older() {
-  const page = await api('/messages?before=' + Math.min(...messages.keys()))
-  for (const m of page) messages.set(m.id, m)
-  return page.length
+/// A message in the records of an agent, or on its own page. What needs the human is on cards instead.
+function message(m, names) {
+  const mine = m.via === 'human'
+  const agent = id => names.get(id) || 'agent ' + id
+  const from = mine ? 'you' : m.from_id ? agent(m.from_id) : m.via
+  const inbox = m.from_id && m.via ? ` (${m.via})` : ''
+  const to = m.to_url || (m.to_id ? agent(m.to_id) : 'you') + inbox
+  return el('article', { id: 'm' + m.id, className: `message ${mine ? 'mine' : ''}` },
+    div('meta', el('b', {}, `${from} → ${to}`), ...m.refs.map(r => link('#m' + r, `↩ #${r}`)),
+      m.question && el('span', { className: 'chip' }, 'question'), !m.handled_at && el('span', { className: 'chip' }, 'open')),
+    ...content(m),
+    m.question?.options.length > 0 && el('ul', {}, ...m.question.options.map(o => el('li', {}, o))),
+    div('meta foot', link('#m' + m.id, '#' + m.id), el('span', {}, time(m.created_at))))
+}
+
+// --- home ---
+
+// There is no conversation to scroll through. Home has what waits for the human, and root knows the rest.
+
+let drafts = new Map() // answers that are not sent yet, by the id of the question: { text, chosen }
+let desk = { questions: [], news: [] }
+let answering = new Set() // on their way to the hub
+
+const draft = id => { if (!drafts.has(id)) drafts.set(id, { text: '', chosen: new Set() }); return drafts.get(id) }
+
+/// What a card refers to, because nobody remembers what "yes, that works" is about.
+const about = m => m.about.map(a => link('#m' + a.id, `${a.mine ? 'You' : 'Before'}: ${begin(a.text, 140) || 'files'}`)).map(a => { a.className = 'about'; return a })
+
+const when = t => day(t) === 'Today' ? clock(t) : time(t)
+const origin = m => div('meta', el('b', {}, m.from_id ? 'root' : m.via), link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, when(m.created_at)))
+
+function answer(m, body) {
+  if (answering.has(m.id)) return
+  answering.add(m.id)
+  act(async () => {
+    await api('/messages', { body, refs: [m.id] })
+    drafts.delete(m.id)
+    toast('Answered')
+  }).finally(() => answering.delete(m.id))
+}
+
+function questionCard(m) {
+  const { options, multiple, urgent } = m.question
+  const d = draft(m.id)
+  const send = () => {
+    const body = [options.filter(o => d.chosen.has(o)).join('\n'), d.text.trim()].filter(Boolean).join('\n\n')
+    if (body) answer(m, body)
+    else text.focus()
+  }
+  const text = el('textarea', {
+    rows: 1, value: d.text, placeholder: options.length ? 'Something else, or a comment' : 'Your answer', ariaLabel: 'Answer to #' + m.id,
+    oninput: () => { d.text = text.value },
+    onkeydown: e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send() },
+  })
+  const buttons = options.map(o => button(o, () => {
+    const on = !d.chosen.has(o)
+    if (!multiple) d.chosen.clear()
+    if (on) d.chosen.add(o)
+    else d.chosen.delete(o)
+    buttons.forEach((b, i) => { b.ariaPressed = String(d.chosen.has(options[i])) })
+  }, 'option'))
+  buttons.forEach((b, i) => { b.ariaPressed = String(d.chosen.has(options[i])) })
+  return el('article', { id: 'm' + m.id, className: 'card question' + (urgent ? ' urgent' : '') },
+    origin(m), ...about(m), ...content(m),
+    buttons.length > 0 && div('options', multiple && el('small', {}, 'You can choose several'), ...buttons), text,
+    div('actions',
+      button('You decide', () => answer(m, 'You decide.')),
+      button('Drop', () => act(async () => { await api(`/messages/${m.id}/done`, {}); drafts.delete(m.id) })),
+      button('With files', () => { replyBelow(m, [...d.chosen, d.text].filter(Boolean).join('\n')); drafts.delete(m.id); text.value = ''; refresh(true) }),
+      button('Answer', send, 'primary')))
+}
+
+const newsCard = m => el('article', { id: 'm' + m.id, className: 'card news' }, origin(m), ...about(m), ...content(m),
+  div('actions', button('Reply', () => replyBelow(m)), button('Got it', () => act(() => api(`/messages/${m.id}/done`, {})), 'quiet')))
+
+/// `open` has the oldest first.
+function showHome(open, agents) {
+  const mine = open.filter(m => m.via === 'human')
+  const asked = open.filter(m => m.question)
+  desk = { questions: [...asked.filter(m => m.question.urgent), ...asked.filter(m => !m.question.urgent)], news: open.filter(m => m.via !== 'human' && !m.question) }
+  keepDrafts(asked)
+  const { questions, news } = desk
+  const root = agents.find(a => a.parent_id === null)
+  return [
+    questions.length > 0 && div('head', el('h2', {}, questions.length === 1 ? 'One question for you' : `${questions.length} questions for you`)),
+    ...questions.map(questionCard),
+    news.length > 0 && div('head apart', el('h2', {}, 'News'),
+      news.length > 1 && button('Got it all', () => act(async () => { for (const m of desk.news) await api(`/messages/${m.id}/done`, {}) }))),
+    ...news.map(newsCard),
+    !questions.length && !news.length && div('empty', el('h1', {}, 'Nothing is waiting for you'),
+      el('p', {}, 'Tell root what to do next, or ask about anything that happened before. Root is the agent at the top, and creates others for whatever you need.')),
+    (mine.length > 0 || root?.running) && div('with-root',
+      root?.running ? div('working', el('i'), el('i'), el('i'), el('span', {}, 'root is working')) : el('small', {}, root?.state === 'stopped' ? 'root is stopped' : 'root has not finished'),
+      mine.length > 3 && link('#a' + root.id, `and ${mine.length - 3} more`),
+      ...mine.slice(-3).map(m => link('#m' + m.id, `You: ${begin(m.body, 140) || 'files'}${m.about.length ? ` (about: ${begin(m.about[0].text)})` : ''}`))),
+  ]
+}
+
+/// Root can take a question back, also while somebody is typing an answer.
+function keepDrafts(asked) {
+  for (const [id, d] of drafts) {
+    if (answering.has(id) || asked.some(m => m.id === id)) continue
+    drafts.delete(id)
+    if (!d.text.trim()) continue
+    $('body').value = [$('body').value, d.text].filter(Boolean).join('\n')
+    grow()
+    toast(`Question #${id} is closed. What you typed is in the box below.`, { seconds: 10 })
+  }
+}
+
+/// One message on its own, with what it refers to.
+async function showMessage(m, agents) {
+  const names = new Map(agents.map(a => [a.id, a.name]))
+  const before = await Promise.all(m.about.map(a => api('/messages/' + a.id)))
+  return [
+    div('head', el('h1', {}, 'Message #' + m.id), el('span', { className: 'dim' }, m.handled_at ? 'Nothing left to do.' : 'Not finished yet.'), button('Ask root about it', () => replyBelow(m), 'quiet')),
+    ...[...before, m].map(x => message(x, names)),
+  ]
+}
+
+/// What was said in a call with root.
+async function showTranscript(id) {
+  const { text } = await api('/calls/' + id)
+  const names = { Human: 'you', Voice: 'voice', Agent: 'root to the voice', 'Agent, silently': 'root to the voice, silently' }
+  return [
+    div('head', el('h1', {}, 'Your call with root')),
+    div('card said', ...text.split('\n').map(l => l.match(/^\[([\d:]+)\] (Human|Voice|Agent, silently|Agent): (.*)$/) || l && [l, '', '', l]).filter(Boolean).map(([, at, who, said]) =>
+      el('p', { className: who.startsWith('Agent') ? 'dim' : '' }, el('b', { title: at }, names[who] || ''), ' ', said)),
+    !text && el('p', { className: 'dim' }, 'Nobody said anything.')),
+  ]
 }
 
 let sending = false
@@ -256,18 +305,18 @@ $('composer').onsubmit = e => {
     await Promise.all(uploads.map(u => u.done))
     const body = $('body').value
     if (!body.trim() && !pictures.length && !uploads.length) return
-    await api('/messages', { body, refs: [...replyTo], images: pictures.map(p => p.slice(p.indexOf(',') + 1)), files: uploads.map(({ id, name, folder }) => ({ id, name, folder })) })
+    await api('/messages', { body, refs: [...replyTo.keys()], images: pictures.map(p => p.slice(p.indexOf(',') + 1)), files: uploads.map(({ id, name, folder }) => ({ id, name, folder })) })
     toast('')
     pictures = []
     uploads = []
     showPictures()
-    for (const id of replyTo) if (messages.has(id)) messages.get(id).handled_at = 1
+    for (const id of replyTo.keys()) drafts.delete(id)
     $('body').value = ''
     grow()
     replyTo.clear()
     showRefs()
-    if (location.hash === '#open') toast('Sent')
-    else followEnd = true
+    if (location.hash) location.hash = ''
+    followEnd = true
   }).finally(() => { sending = false; $('send').disabled = false })
 }
 function grow() {
@@ -716,7 +765,7 @@ async function showAgent(id, agents) {
     d.inboxes.length > 0 && section('Inboxes', null, table(['Name', 'For'], d.inboxes.map(i => el('tr', {}, cell(el('b', {}, i.name)), cell(i.description))))),
     d.voice_lines.length > 0 && section('Voice lines', null, table(['Name', 'Callers', 'Voice', 'Updates'], d.voice_lines.map(l => el('tr', {}, cell(el('b', {}, l.name)), cell(l.callers), cell(l.voice || 'default'), cell(l.update_minutes ? `every ${l.update_minutes} min` : 'when needed'))))),
     d.voice_calls.length > 0 && section('Calls', null, table(['Started', 'With', 'Minutes', 'Cost', ''], d.voice_calls.map(c => el('tr', {}, cell(time(c.started_at)), cell(c.line || 'you'),
-      cell((c.seconds / 60).toFixed(1)), cell(usd(c.cost)), cell(!c.ended_at && button('Hang up', () => act(() => api(`/calls/${c.id}/end`, {})))))))),
+      cell((c.seconds / 60).toFixed(1)), cell(usd(c.cost)), cell(!c.ended_at ? button('Hang up', () => act(() => api(`/calls/${c.id}/end`, {}))) : !c.line && link('#c' + c.id, 'What was said')))))),
     section('Runs', null, d.runs.length ? table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
       cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running')),
       cell(r.calls), cell(usd(r.cost))))) : el('p', { className: 'dim' }, 'It has not run yet.')),
@@ -755,7 +804,8 @@ async function showRun(id, agents) {
 // --- navigation and refresh ---
 
 let shown = ''       // the current view's data, to redraw only on changes
-let followEnd = true // keep the newest message in view
+let followEnd = false // show what comes after the message that was just sent
+let wasHome = false   // whether the home page is on the screen
 let turn = 0
 let offline = false
 let ready = false    // whether we know that there is a model
@@ -772,15 +822,17 @@ function keepPlace() {
   }
 }
 
-/// Replaces only what is between the equal parts at the start and at the end.
+/// Parts that did not change stay, also between others that did. None is moved, because that would end typing in it.
 function update(next) {
-  const old = [...main.children]
-  let [start, end] = [0, 0]
-  while (start < Math.min(old.length, next.length) && old[start].isEqualNode(next[start])) start++
-  while (end < Math.min(old.length, next.length) - start && old.at(-1 - end).isEqualNode(next.at(-1 - end))) end++
-  const after = old[old.length - end] || null
-  for (const e of old.slice(start, old.length - end)) e.remove()
-  for (const e of next.slice(start, next.length - end)) main.insertBefore(e, after)
+  let at = main.firstElementChild
+  for (const e of next) {
+    let same = at
+    while (same && !same.isEqualNode(e)) same = same.nextElementSibling
+    if (!same) { main.insertBefore(e, at); continue }
+    while (at !== same) { const gone = at; at = at.nextElementSibling; gone.remove() }
+    at = same.nextElementSibling
+  }
+  while (at) { const gone = at; at = at.nextElementSibling; gone.remove() }
 }
 
 async function show(force) {
@@ -790,40 +842,45 @@ async function show(force) {
     try { if (!(await api('/models')).models.length) location.hash = '#models' } catch { ready = false }
   }
   const [, kind, id, file] = location.hash.match(/^#([a-z]*)(\d*)(?:\/(.+))?$/) || [, '', '']
-  const isChat = kind === '' || kind === 'm'
-  const isMessages = isChat || kind === 'open'
   const [agents, open] = await Promise.all([api('/agents'), api('/messages?open=true')])
   open.reverse()
-  const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
-    : kind === 'open' ? showOpen(open) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
+  // Notifications lead to a message, which is a card on the home page as long as it waits for the human.
+  const isCard = kind === 'm' && open.some(m => m.id === +id && m.via !== 'human')
+  const isHome = isCard || !['m', 'c', 'a', 'f', 'r', 'agents', 'models'].includes(kind)
+  const view = isHome ? showHome(open, agents) : kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
+    : kind === 'm' ? await showMessage(await api('/messages/' + id), agents) : kind === 'c' ? await showTranscript(id) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : await showRun(+id, agents)
   if (mine !== turn) return // the user has moved on
   if (offline) { offline = false; toast('Connected again') }
   const [atEnd, restore] = [isAtEnd(), keepPlace()]
-  $('composer').hidden = !isMessages
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isMessages ? '' : kind === 'models' ? '#models' : '#agents')))
-  const waiting = open.filter(m => m.via !== 'human').length
+  $('composer').hidden = !isHome && kind !== 'm'
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isHome || kind === 'm' ? '' : kind === 'models' ? '#models' : '#agents')))
+  const waiting = open.filter(m => m.question).length
   $('count').hidden = !waiting
   $('count').textContent = waiting
-  $('waiting').hidden = !waiting || !isChat
-  $('waiting').textContent = waiting + ' unanswered'
+  document.title = waiting ? `(${waiting}) agent-hub` : 'agent-hub'
   const root = agents.find(a => a.parent_id === null)
   $('today').hidden = !root
   if (root) $('today').replaceChildren(el('span', {}, el('b', {}, usd(root.spent)), ' today'), meter(root.spent, root.budget))
   const next = el('main', {}, ...view.filter(Boolean))
   if (!force && next.innerHTML === shown) return restore()
   shown = next.innerHTML
+  const known = new Set([...main.querySelectorAll(':scope > article')].map(e => e.id))
+  const arrived = isHome && !wasHome
+  wasHome = isHome
   // Parts that did not change stay, which keeps selected text and scroll positions. Not on pages
   // whose buttons hold data that may have changed.
-  if (isMessages || kind === 'r') update([...next.children])
+  if (isHome || kind === 'r') update([...next.children])
   else main.replaceChildren(...next.children)
-  if (kind === 'm') {
-    const m = $('m' + id)
-    m?.classList.add('target')
-    if (force === 'moved') m?.scrollIntoView({ block: 'center' })
+  if (isCard) $('m' + id)?.classList.add('target')
+  if (isCard && force === 'moved') $('m' + id).scrollIntoView({ block: 'center' })
+  else if (force === 'moved' || arrived && !followEnd) scrollTo(0, 0)
+  else if (isHome && (followEnd || atEnd) && !main.contains(document.activeElement)) {
+    // What just arrived is read from its beginning.
+    const first = [...main.querySelectorAll(':scope > .news')].find(e => !known.has(e.id))
+    if (first) first.scrollIntoView({ block: 'start' })
+    else if (followEnd) scrollTo(0, document.body.scrollHeight)
     else restore()
-  } else if (isChat && (followEnd || atEnd)) scrollTo(0, document.body.scrollHeight)
-  else if (force === 'moved') scrollTo(0, 0)
-  else restore()
+  } else restore()
   followEnd = false
 }
 
@@ -831,14 +888,6 @@ const refresh = how => show(how).catch(e => {
   if (e instanceof TypeError) { offline = true; e = new Error('The hub cannot be reached') }
   if (e.message !== 'Log in first') toast(e.message, { bad: true, seconds: 0 })
 })
-onhashchange = () => { followEnd = !location.hash; refresh('moved') }
-// Nothing changes for the browser if the chat is already open, except that it goes to the top.
-document.addEventListener('click', e => {
-  if (!e.target.closest('a[href="#"]') || location.hash || e.ctrlKey || e.metaKey || e.shiftKey) return
-  e.preventDefault()
-  scrollTo(0, document.body.scrollHeight)
-  followEnd = true
-  refresh('moved')
-})
+onhashchange = () => refresh(followEnd ? true : 'moved')
 setInterval(() => { if (!document.hidden) refresh() }, 3000)
 refresh('moved')

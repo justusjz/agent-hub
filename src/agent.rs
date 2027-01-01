@@ -215,7 +215,8 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
             s += "\n<unanswered-by-the-human>\n";
             for m in unanswered.iter().rev().take(50).rev() {
                 let start: String = m.body.chars().take(150).collect();
-                s += &format!("#{} {}: {}\n", m.id, crate::time(m.created_at), start.replace('\n', " "));
+                let kind = if m.question.is_some() { "question" } else { "news" };
+                s += &format!("#{} {kind}, {}: {}\n", m.id, crate::time(m.created_at), start.replace('\n', " "));
             }
             s += "</unanswered-by-the-human>\n";
         }

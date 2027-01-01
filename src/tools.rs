@@ -2,7 +2,7 @@
 
 use crate::{
     Hub,
-    db::{Agent, From, Inbox},
+    db::{Agent, From, Inbox, Question},
     docker, files, images, models, voice,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
@@ -10,6 +10,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+/// Answers that a question can offer.
+const MAX_OPTIONS: usize = 8;
 
 pub fn definitions() -> Vec<BetaTool> {
     let list = [
@@ -94,6 +97,15 @@ pub fn definitions() -> Vec<BetaTool> {
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
                 "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5, which the recipient sees. Not for inboxes and calls."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": format!("Paths of other files or whole folders in your container, up to {} with {} MB each. The recipient gets copies. Not for inboxes and calls.", files::MAX_ATTACHED, files::MAX_SIZE >> 20)},
+                "question": {
+                    "type": "object",
+                    "description": "Only from root to the human: this is a question, which waits until it is answered. One message for each question. Leave it out for everything that needs no answer.",
+                    "properties": {
+                        "options": {"type": "array", "items": {"type": "string"}, "description": format!("Short answers to choose from, up to {MAX_OPTIONS}, the one you recommend first. The human can always write something else, so don't add \"other\". Leave out if there is nothing to choose from.")},
+                        "multiple": {"type": "boolean", "description": "More than one option can be chosen."},
+                        "urgent": {"type": "boolean", "description": "Show it before all other questions, because something important cannot continue without it."},
+                    },
+                },
                 "silent": {"type": "boolean", "description": "Only for calls: the voice should know this, but not say it now."},
             }),
             vec!["to", "body"],
@@ -101,7 +113,7 @@ pub fn definitions() -> Vec<BetaTool> {
         (
             "finish_messages",
             "Mark messages to you as finished. They will not be shown to you again. The root agent can also give the numbers \
-             of messages to the human, once the human has dealt with them without referring to them, for example in a call.",
+             of messages to the human, to take them off the human's screen: once they are dealt with, for example in a call, or when they are outdated.",
             json!({"ids": {"type": "array", "items": {"type": "integer"}}}),
             vec!["ids"],
         ),
@@ -219,6 +231,7 @@ struct Post {
     files: Vec<String>,
     #[serde(default)]
     silent: bool,
+    question: Option<Question>,
 }
 
 #[derive(Deserialize)]
@@ -318,6 +331,11 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
         "post_message" => {
             let i: Post = parse(input)?;
             ensure!(!i.body.trim().is_empty(), "the message is empty");
+            if let Some(q) = &i.question {
+                ensure!(me.parent_id.is_none() && i.to == "parent", "only root can use `question`, and only for the human. Ask others in the body");
+                ensure!(q.options.len() <= MAX_OPTIONS, "a question can have up to {MAX_OPTIONS} options");
+                ensure!(q.options.iter().all(|o| !o.trim().is_empty() && o.chars().count() <= 200), "every option needs 1 to 200 characters");
+            }
             if i.to.starts_with("http://") || i.to.starts_with("https://") {
                 ensure!(i.images.is_empty() && i.files.is_empty(), "images and files can only be sent to your parent and your children");
                 return post_to_url(hub, me, &i).await;
@@ -345,7 +363,7 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             }
             let images = images::store(hub, to, pictures).await?;
             files::deliver(hub, to, &files).await?;
-            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images, &files)?;
+            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images, &files, i.question.as_ref())?;
             Ok(format!("Posted as #{id}."))
         }
         "finish_messages" => {

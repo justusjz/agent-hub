@@ -38,7 +38,6 @@ nav a { padding: .35rem .8rem; border-radius: 99px; color: var(--dim); font-weig
 nav a:hover { text-decoration: none; background: var(--sunken); }
 nav a.here { background: var(--tint); color: var(--accent); }
 .count { margin-left: .4rem; padding: 0 .4rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .75rem; font-weight: 650; }
-#waiting { position: sticky; top: calc(var(--head) + var(--call, 0rem) + .6rem); z-index: 1; align-self: center; height: 1.9rem; margin: .6rem 0 -1.6rem; padding: .25rem .9rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: .85rem; font-weight: 600; box-shadow: var(--shadow); }
 #call { max-width: 54rem; margin: auto; padding: .5rem 1rem; display: flex; align-items: center; gap: .75rem; border-top: 1px solid var(--line); }
 #call button { flex: none; }
 .calling { --call: 3.6rem; }
@@ -64,12 +63,11 @@ main { width: 100%; max-width: 54rem; margin: 0 auto; padding: 1.25rem 1rem 2rem
 button { font: inherit; cursor: pointer; border: 1px solid transparent; border-radius: 9px; padding: .4rem .9rem; font-weight: 550; transition: background .15s, filter .15s; }
 .primary { background: var(--accent); color: var(--on-accent); }
 .primary:hover { filter: brightness(1.08); }
-.quiet, .older { background: var(--card); border-color: var(--line); color: var(--text); }
-.quiet:hover, .older:hover { background: var(--sunken); }
+.quiet { background: var(--card); border-color: var(--line); color: var(--text); }
+.quiet:hover { background: var(--sunken); }
 .quiet, .danger { padding: .25rem .75rem; font-size: .88rem; }
 .danger { background: var(--warn); color: var(--card); }
 .quiet[aria-pressed=true] { background: var(--tint); color: var(--accent); }
-.older { align-self: center; border-radius: 99px; font-size: .88rem; }
 .link { background: none; padding: 0; border: 0; color: var(--accent); font-size: inherit; }
 .link:hover { text-decoration: underline; }
 input, select, textarea { font: inherit; color: inherit; width: 100%; background: var(--sunken); border: 1px solid var(--line); border-radius: 9px; padding: .5rem .7rem; }
@@ -81,24 +79,36 @@ input, select, textarea { font: inherit; color: inherit; width: 100%; background
 .meter i { display: block; height: 100%; min-width: 2px; border-radius: 4px; background: var(--accent); }
 .meter.high i { background: var(--amber); }
 
-/* Chat */
+/* Home */
+.question { border-left: 4px solid var(--accent); }
+.urgent { border-left-color: var(--warn); }
+.news, .question { align-self: center; width: min(100%, 44rem); scroll-margin: calc(var(--head) + var(--call, 0rem) + 1rem) 0 1rem; }
+.head:has(+ .question), .head:has(+ .news), .with-root { align-self: center; width: min(100%, 44rem); }
+.target { outline: 2px solid var(--accent); outline-offset: 2px; }
+.about, .with-root a { color: var(--dim); font-size: .88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.about { border-left: 2px solid var(--line); padding-left: .6rem; }
+.options { display: flex; flex-wrap: wrap; gap: .5rem; }
+.options small { width: 100%; }
+.option { background: var(--card); border-color: var(--line); color: var(--text); text-align: left; overflow-wrap: anywhere; min-width: 0; }
+.option:hover { background: var(--sunken); }
+.option[aria-pressed=true] { background: var(--tint); border-color: var(--accent); color: var(--accent); }
+.question textarea { resize: none; field-sizing: content; max-height: 40dvh; }
+@supports not (field-sizing: content) { .question textarea { height: 4.5rem; resize: vertical; } }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1.1rem; font-size: .88rem; }
+.actions button:last-child { margin-left: auto; }
+.with-root { display: grid; gap: .2rem; padding-left: .3rem; margin-top: auto; }
+.cut { overflow: hidden; text-overflow: ellipsis; }
+
+/* Messages of agents */
 .message { max-width: min(85%, 44rem); align-self: flex-start; background: var(--card); border: 1px solid var(--line); border-radius: 4px 16px 16px 16px; padding: .7rem 1rem; box-shadow: var(--shadow); display: grid; gap: .35rem; }
 .message.mine { align-self: flex-end; background: var(--tint); border-color: transparent; border-radius: 16px 4px 16px 16px; box-shadow: none; }
-.call { align-self: center; width: min(100%, 44rem); border: 1px solid var(--line); border-radius: 12px; font-size: .9rem; }
-.call > button { width: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .75rem; padding: .55rem 1rem; background: none; color: var(--dim); font-weight: 400; text-align: left; }
-.call > button b { color: var(--text); }
-.fold { margin-left: auto; color: var(--accent); }
-.said { padding: .1rem 1rem .8rem; display: grid; gap: .4rem; overflow-wrap: anywhere; }
+.said { overflow-wrap: anywhere; }
 .said p { margin: 0; }
 .said b { font-size: .82rem; margin-right: .2rem; }
-.message.open { border-color: var(--accent); }
-.message.target { outline: 2px solid var(--accent); outline-offset: 2px; }
 .meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .75rem; font-size: .82rem; color: var(--dim); }
 .meta b { color: var(--text); }
 .foot a { color: inherit; }
-.actions { margin-left: auto; display: flex; gap: .9rem; }
-.day { align-self: center; font-size: .8rem; font-weight: 550; color: var(--dim); margin-top: .4rem; }
-.working { display: flex; align-items: center; gap: .3rem; color: var(--dim); font-size: .88rem; padding-left: .3rem; }
+.working { display: flex; align-items: center; gap: .3rem; color: var(--dim); font-size: .88rem; }
 .working i { width: .4rem; height: .4rem; border-radius: 50%; background: var(--accent); animation: pulse 1.2s infinite ease-in-out; }
 .working i:nth-child(2) { animation-delay: .15s; }
 .working i:nth-child(3) { animation-delay: .3s; }
@@ -109,6 +119,7 @@ input, select, textarea { font: inherit; color: inherit; width: 100%; background
 #body { display: block; border: 0; background: none; resize: none; max-height: 40dvh; padding: .3rem .5rem .5rem; outline: 0; }
 #refs { display: flex; flex-wrap: wrap; gap: .4rem; }
 #refs:not(:empty) { padding: 0 .4rem .4rem; }
+#refs .chip { max-width: 100%; }
 .hint { font-size: .8rem; color: var(--dim); margin-left: auto; }
 
 .images { display: flex; flex-wrap: wrap; gap: .5rem; }

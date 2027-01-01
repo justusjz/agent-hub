@@ -2,7 +2,8 @@
 
 A tree of agents that run on their own, and one place to talk to them.
 
-You post messages to the root agent and it posts messages to you, at any time and in any order.
+You tell the root agent what you want, and it tells you what matters and asks what it needs to know. There is no
+chat history to keep track of: you see what waits for you, and ask root about everything else.
 Root creates agents below it, which create agents below them. Everything else, such as integrations,
 schedules or servers, is code the agents write themselves.
 
@@ -47,6 +48,19 @@ described at its top into `.env` next to it, and run `docker compose up -d`.
 To update, run `docker compose pull && docker compose up -d`. If there is a new agent image, the hub
 recreates the containers. All other settings are listed in the compose file.
 
+## Talking to root
+
+The page *Home* works like a call, just in writing. It does not show the conversation, only what is open:
+
+- **Questions**, each on its own card, with answers to choose from if there are any. Urgent ones come first.
+  Answer them in any order. *You decide* leaves it to root, and *Drop* tells root that you won't answer.
+- **News**, until you press *Got it*. Above each card is what it refers to.
+- **What root has not finished** of what you wrote.
+
+The box below is for everything else, also for many questions at once, such as "yes to everything about the server, and
+drop the rest". Root then takes them off the page, as it does with those that are outdated. If you want to know something
+from earlier, ask root. The records are still on root's page under *Agents*: the last 100 messages, and what was said in calls.
+
 ## Models
 
 The page *Models* lists providers, which are Anthropic or any endpoint compatible with its API, and their
@@ -71,10 +85,10 @@ Set up *Voice* on the page *Models* with an OpenAI API key. Then *Talk* next to 
 
 [GPT-Live](https://developers.openai.com/api/docs/guides/live) listens and speaks, and the sound goes directly
 between it and your browser. It is only the voice: when it needs root, root gets what was said, and answers
-in the call. The chat only shows that there was a call, which unfolds to all that was said, also by root to the
-voice. What is ready after you hang up comes as a message. The voice also knows what you have not answered yet,
+in the call. All that was said, also by root to the voice, is on root's page under *Calls*. What is ready after you
+hang up comes as news. The voice also knows what you have not answered yet,
 and root marks what you deal with in a call as done. At the start of a call with root, OpenAI gets the last and
-the unanswered messages of the chat, the end of the last call and the list of agents. It gets nothing of that on
+the unanswered written messages, the end of the last call and the list of agents. It gets nothing of that on
 other voice lines, only what the agent wrote for it.
 
 With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,

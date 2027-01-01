@@ -13,7 +13,7 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5M12 12H5.5v4M12 12h6.5v4"/><circle cx="12" cy="5" r="2.4"/><circle cx="5.5" cy="18.5" r="2.4"/><circle cx="18.5" cy="18.5" r="2.4"/></svg>
       <span>agent-hub</span>
     </a>
-    <nav><a href="#">Chat<span id="count" class="count" hidden></span></a><a href="#agents">Agents</a><a href="#models">Models</a></nav>
+    <nav><a href="#">Home<span id="count" class="count" hidden></span></a><a href="#agents">Agents</a><a href="#models">Models</a></nav>
     <a id="today" href="#agents" hidden></a>
   </div>
   <div id="call" hidden>
@@ -23,12 +23,11 @@
     <button type="button" id="hang-up" class="danger">Hang up</button>
   </div>
 </header>
-<a id="waiting" href="#open" hidden></a>
 <main id="main"></main>
 <form id="composer" hidden>
   <div id="refs"></div>
   <div id="pictures"></div>
-  <textarea id="body" rows="1" placeholder="Message root" aria-label="Message root"></textarea>
+  <textarea id="body" rows="1" placeholder="Tell or ask root anything" aria-label="Message root"></textarea>
   <div class="row">
     <div class="attach">
       <button type="button" id="attach" class="quiet" aria-haspopup="true" aria-expanded="false">Attach</button>

@@ -97,7 +97,7 @@ pub struct Call {
 enum Order {
     /// `silent`: the voice should know it, but not say it.
     Say { text: String, refs: Vec<i64>, silent: bool },
-    /// There is a new message in the chat. It is not part of the call, so the transcript does not have it.
+    /// There is a new written message for the human. It is not part of the call, so the transcript does not have it.
     Announce(String),
     HangUp,
 }
@@ -233,7 +233,8 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
         None => {
             instructions += "\nYou speak with the human who owns this system, a tree of agents. The agent behind you is \"root\", \
                              which is in charge of all others. The human also exchanges written messages with root, and the \
-                             conversation so far is the end of that chat. What is said in calls does not appear there.\n";
+                             conversation so far is the end of that. On the screen, the human only sees open questions \
+                             and news, not the whole conversation, and nothing of what is said in calls.\n";
             if let Some(c) = hub.db.human_calls()?.into_iter().find(|c| c.ended_at.is_some()) {
                 let all = secrets::hide(hub, agent, transcript(hub, &c)?)?;
                 let skipped = all.chars().count().saturating_sub(4000);
@@ -250,11 +251,11 @@ fn session(hub: &Hub, settings: &Settings, line: Option<&Line>, agent: i64) -> R
             }
             let unanswered = unanswered(hub, agent)?;
             instructions += &unanswered;
-            let mut messages = hub.db.human_messages(i64::MAX, 12, false)?;
+            let mut messages = hub.db.human_messages(12, false)?;
             messages.reverse();
             for m in messages {
                 let (role, kind) = if m.via.as_deref() == Some("human") { ("user", "input_text") } else { ("assistant", "output_text") };
-                let text: String = secrets::hide(hub, agent, m.body)?.chars().take(1000).collect();
+                let text: String = secrets::hide(hub, agent, m.text())?.chars().take(1000).collect();
                 if !text.trim().is_empty() {
                     input.push(json!({"type": "message", "role": role, "content": [{"type": kind, "text": text}]}));
                 }
@@ -294,7 +295,8 @@ fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
         return Ok(String::new());
     }
     let mut s = format!(
-        "\nThe human has not answered these {} messages yet, oldest first. Some only inform and need no answer. You cannot mark \
+        "\nThe human has not dealt with these {} messages yet, oldest first. Those marked as a question wait for an answer, urgent \
+         ones above all. The others usually only inform. You cannot mark \
          them as answered, but root does so when it reads what was said here. If the human answers one, delegate, and make clear in \
          your words which one it is about. The line before each message is for you, so don't read it out.\n",
         open.len()
@@ -305,14 +307,20 @@ fn unanswered(hub: &Hub, agent: i64) -> Result<String> {
     for m in &open[open.len().saturating_sub(SHOWN)..] {
         // In the same second counts as new: better twice than never.
         let new = if last_call.is_some_and(|t| m.created_at >= t) { ", new since the last call" } else { "" };
-        let mut text: String = secrets::hide(hub, agent, m.body.clone())?.chars().take(600).collect();
-        if m.body.chars().count() > 600 {
+        let kind = match &m.question {
+            Some(q) if q.urgent => ", an urgent question",
+            Some(_) => ", a question",
+            None => "",
+        };
+        let whole = secrets::hide(hub, agent, m.text())?;
+        let mut text: String = whole.chars().take(600).collect();
+        if text.len() < whole.len() {
             text += " [cut off, root knows the rest]";
         }
         if !m.images.is_empty() || !m.files.is_empty() {
-            text += " [with files, in the chat]";
+            text += " [with files, on the screen]";
         }
-        s += &format!("\n[#{}, {}{new}]\n{text}\n", m.id, ago(now() - m.created_at));
+        s += &format!("\n[#{}, {}{new}{kind}]\n{text}\n", m.id, ago(now() - m.created_at));
     }
     Ok(s)
 }
@@ -609,17 +617,17 @@ pub fn transcript(hub: &Hub, call: &VoiceCall) -> Result<String> {
     }
 }
 
-/// Tells the human about a new message in the chat, if they are in a call.
+/// Tells the human about a new written message, if they are in a call.
 pub fn announce(hub: &Hub, from: &From, body: &str, files: usize) {
     for call in hub.calls.lock().unwrap().values().filter(|c| c.human && !c.closing) {
         let from = if matches!(from, From::Hub) { "the hub itself" } else { "the agent" };
-        let mut text = format!("(New in the written chat, from {from}. Say briefly what it is about, unless you just did.) ");
+        let mut text = format!("(New on the human's screen, from {from}. Say briefly what it is about, unless you just did.) ");
         text += head(body, MAX_SPOKEN);
         if text.len() < body.len() {
-            text += "\n(This is only the beginning. The rest is in the chat.)";
+            text += "\n(This is only the beginning. The rest is on the screen.)";
         }
         if files > 0 {
-            text += "\n(There are also files, in the chat.)";
+            text += "\n(There are also files, on the screen.)";
         }
         call.orders.send(Order::Announce(text)).ok();
     }
