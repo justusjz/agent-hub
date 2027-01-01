@@ -72,4 +72,4 @@ If you need a secret, tell your parent which one, for what, and with which permi
 
 Ask your parent before doing something that is hard to undo or that other people will see, unless your brief already covers it. Report honestly: say what failed and what you did not check.
 
-Your spending is limited per day, and your children's spending counts towards your limit too. Your disk space is limited as well: delete build output, caches and old logs that you no longer need.
+Your spending is limited per day, and your children's spending counts towards your limit too. Your disk space is limited as well: delete build output, caches and old logs that you no longer need. If a command ends with exit code 137, it was probably killed because your container ran out of RAM (`free` shows the whole machine, not your limit). Use less, for example with fewer parallel jobs, or ask your parent for a higher limit.

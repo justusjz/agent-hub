@@ -72,10 +72,11 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let c = &hub.cfg;
+    let [memory, swap] = memory(hub.memory_limit(&hub.db.agent(agent.id)?));
     let mut args: Vec<String> = [
         "run", "-d", "--init", "--restart", "unless-stopped", "--name", &name, "--hostname", &agent.name,
         "--label", "agent-hub", "--label", LAYOUT, "--network", &c.agent_network,
-        "--memory", &c.agent_memory, "--cpus", &c.agent_cpus, "--pids-limit", "1024",
+        "--memory", &memory, "--memory-swap", &swap, "--cpus", &c.agent_cpus, "--pids-limit", "1024",
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
     ]
     .map(String::from)
@@ -89,6 +90,28 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
     args.extend(["-v".into(), format!("{}:/home/agent/logs:ro", logs.display())]);
     args.push(c.agent_image.clone());
     docker(&args.iter().map(String::as_str).collect::<Vec<_>>()).await.map(drop)
+}
+
+/// The values for Docker: RAM, and RAM plus swap.
+fn memory(gb: f64) -> [String; 2] {
+    let bytes = (gb * (1u64 << 30) as f64) as u64;
+    [bytes, bytes * 2].map(|b| b.to_string())
+}
+
+/// Changes how much RAM an agent can use, also in its running container.
+/// Without a new limit, this applies the current one.
+pub async fn set_memory(hub: &Hub, id: i64, new: Option<f64>) -> Result<()> {
+    let _lock = hub.docker_lock.lock().await;
+    let gb = new.unwrap_or(hub.memory_limit(&hub.db.agent(id)?));
+    if !(0.25..=4096.0).contains(&gb) {
+        bail!("the RAM limit must be at least 0.25 GB");
+    }
+    let [ram, swap] = memory(gb);
+    match docker(&["update", "--memory", &ram, "--memory-swap", &swap, &container(hub, id)]).await {
+        Err(e) if !e.to_string().to_lowercase().contains("no such") => return Err(e),
+        _ => {} // a container that does not exist yet gets the limit when it is created
+    }
+    new.map_or(Ok(()), |gb| hub.db.set_memory_limit(id, gb))
 }
 
 /// Stops the container and everything in it. `ensure` starts it again.

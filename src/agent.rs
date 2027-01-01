@@ -146,7 +146,7 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
         None => "You are the root agent. Your parent is the human.\n".into(),
     };
     s += &format!("Spent today: ${:.2} of ${:.2}.\n", db.spent_today(me.id)?, me.budget);
-    s += &format!("You run on the model {:?}.\n", model.name);
+    s += &format!("You run on the model {:?}. Your container has {} GB of RAM.\n", model.name, hub.memory_limit(me));
     if let Some((outcome, at)) = db.last_run(me.id)? {
         s += &format!("Your last run ended {}: {outcome}.\n", crate::time(at));
     }

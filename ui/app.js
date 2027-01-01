@@ -224,7 +224,7 @@ async function showAgents(agents) {
 
 const changeLimit = (a, name, title, hint, old) => {
   const value = input({ type: 'number', step: 'any', min: 0, required: true, value: old, autofocus: true })
-  openForm(title, hint, [field(name === 'disk' ? 'GB' : 'USD per day', value)], () => api(`/agents/${a.id}/limits`, { [name]: +value.value }))
+  openForm(title, hint, [field(name === 'budget' ? 'USD per day' : 'GB', value)], () => api(`/agents/${a.id}/limits`, { [name]: +value.value }))
 }
 
 // A form in a dialog, because the page behind it is redrawn all the time. `save` can fail.
@@ -373,7 +373,8 @@ async function showAgent(id, agents) {
     alive && div('tiles',
       tile('Model', d.model || 'none', () => act(() => changeModel(a))),
       tile('Spent today', `${usd(a.spent)} of ${usd(a.budget)}`, () => changeLimit(a, 'budget', 'Budget of ' + a.name, 'Includes all agents below it.', a.budget), meter(a.spent, a.budget)),
-      tile('Disk', `${a.disk.toFixed(1)} of ${a.disk_limit} GB`, () => changeLimit(a, 'disk', 'Disk limit of ' + a.name, 'Above it, the agent and its container are stopped.', a.disk_limit), meter(a.disk, a.disk_limit))),
+      tile('Disk', `${a.disk.toFixed(1)} of ${a.disk_limit} GB`, () => changeLimit(a, 'disk', 'Disk limit of ' + a.name, 'Above it, the agent and its container are stopped.', a.disk_limit), meter(a.disk, a.disk_limit)),
+      tile('RAM limit', `${a.memory} GB`, () => changeLimit(a, 'memory', 'RAM limit of ' + a.name, 'Applies right away. If the agent is using more than that, some of its programs are killed.', a.memory))),
     section('Brief', null, markdown(d.agent.brief)),
     alive && section('Secrets', button('Add secret', () => act(() => addSecret(id)), 'quiet'),
       d.secrets.length ? div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s, button('✕', () => {

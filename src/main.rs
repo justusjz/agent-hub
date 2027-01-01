@@ -92,6 +92,10 @@ async fn main() -> Result<()> {
         if let Err(e) = docker::ensure(&hub, &a).await {
             eprintln!("container of agent {}: {e:#}", a.id);
         }
+        // The default may have changed.
+        if let Err(e) = docker::set_memory(&hub, a.id, None).await {
+            eprintln!("RAM limit of agent {}: {e:#}", a.id);
+        }
     }
     for t in hub.db.tasks(None)? {
         tokio::spawn(task::watch(hub.clone(), t));
@@ -256,6 +260,11 @@ impl Hub {
             self.maybe_dream(a, run, memory)?;
         }
         Ok(())
+    }
+
+    /// GB of RAM.
+    pub fn memory_limit(&self, agent: &db::Agent) -> f64 {
+        agent.memory_limit.unwrap_or(self.cfg.agent_memory)
     }
 
     /// Tells the human once.

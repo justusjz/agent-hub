@@ -19,6 +19,8 @@ pub struct Agent {
     pub disk_mark: i64,
     /// None: the default model.
     pub model_id: Option<i64>,
+    /// GB of RAM. None: the default.
+    pub memory_limit: Option<f64>,
     pub state: String,
     pub failures: i64,
 }
@@ -75,7 +77,7 @@ pub fn today() -> i64 {
     now() / 86400 * 86400
 }
 
-const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id";
+const AGENT: &str = "id, parent_id, name, brief, budget, state, failures, disk_limit, disk_mark, model_id, memory_limit";
 const MESSAGE: &str = "id, from_id, via, to_id, body, refs, created_at, handled_at, to_url";
 /// `tree` is the agent ?1 and all its descendants, destroyed ones included.
 const TREE: &str = "WITH RECURSIVE tree(id) AS (
@@ -93,6 +95,7 @@ fn agent(r: &Row) -> rusqlite::Result<Agent> {
         disk_limit: r.get(7)?,
         disk_mark: r.get(8)?,
         model_id: r.get(9)?,
+        memory_limit: r.get(10)?,
     })
 }
 
@@ -150,6 +153,9 @@ fn migrate(db: &Connection) -> Result<()> {
         db.execute_batch(
             "BEGIN; ALTER TABLE agents ADD COLUMN model_id INTEGER; ALTER TABLE calls ADD COLUMN model_id INTEGER; COMMIT;",
         )?;
+    }
+    if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "memory_limit")? {
+        db.execute_batch("ALTER TABLE agents ADD COLUMN memory_limit REAL")?;
     }
     Ok(())
 }
@@ -448,6 +454,12 @@ impl Db {
 
     pub fn set_disk_limit(&self, id: i64, gb: f64) -> Result<()> {
         self.exec("UPDATE agents SET disk_limit = ?2, disk_mark = 0 WHERE id = ?1", params![id, gb])?;
+        Ok(())
+    }
+
+    /// Use `docker::set_memory`, which also changes the container.
+    pub fn set_memory_limit(&self, id: i64, gb: f64) -> Result<()> {
+        self.exec("UPDATE agents SET memory_limit = ?2 WHERE id = ?1", params![id, gb])?;
         Ok(())
     }
 
@@ -827,7 +839,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();

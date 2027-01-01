@@ -158,6 +158,7 @@ async fn agents(State(hub): S) -> Reply {
         let mut v = json!(a);
         v["running"] = hub.is_running(a.id).into();
         v["open"] = hub.db.open_count(a.id)?.into();
+        v["memory"] = hub.memory_limit(&a).into();
         v["disk"] = hub.disk_used(a.id).into();
         v["model"] = models::of(&hub, &a)?.map(|(m, _)| m.name).into();
         v["spent"] = hub.db.spent_today(a.id)?.into();
@@ -204,11 +205,15 @@ async fn start(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Repl
 struct Limits {
     budget: Option<f64>,
     disk: Option<f64>,
+    memory: Option<f64>,
 }
 
 async fn limits(State(hub): S, Path(id): Path<i64>, Json(l): Json<Limits>) -> Reply {
     if l.budget.into_iter().chain(l.disk).any(|x| x <= 0.0) {
         return Err(Error(StatusCode::BAD_REQUEST, "limits must be positive".into()));
+    }
+    if let Some(gb) = l.memory {
+        docker::set_memory(&hub, id, Some(gb)).await.map_err(bad)?;
     }
     if let Some(gb) = l.disk {
         hub.db.set_disk_limit(id, gb)?;

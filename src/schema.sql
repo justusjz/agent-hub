@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS agents (
   retry_at INTEGER,                             -- wake at this time even without new messages
   budget_notice INTEGER NOT NULL DEFAULT 0,     -- start of the day of the last budget notice
   dreamed INTEGER NOT NULL DEFAULT 0,           -- the last run before the last dream
+  memory_limit REAL,                            -- GB of RAM, NULL: the default
   model_id INTEGER,                             -- NULL or not enabled: the default model
   created_at INTEGER NOT NULL
 );

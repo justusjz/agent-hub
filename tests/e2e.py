@@ -297,6 +297,16 @@ def main():
     http(f"{HUB}/api/providers/{provider['id']}/delete", {})
     check("a provider can be deleted", len(models()["providers"]) == 1 and details("evil")["model"] == "other-model")
 
+    # RAM
+    def ram(name): return int(sh("docker", "inspect", "-f", "{{.HostConfig.Memory}}", box(name))) / 2**30
+    check("the default RAM limit", ram("worker") == 2 and agents()["worker"]["memory"] == 2)
+    human(script([["configure_agent", {"name": "worker", "memory": 0.5}], post("worker", script([bash("head -c 1500m /dev/zero | tail | wc -c; echo codes ${PIPESTATUS[*]}")], [FINISH]))], [FINISH]))
+    wait("a parent can change it in the running container", lambda: ram("worker") == 0.5)
+    wait("a command that needs more is killed", lambda: "codes 141 137 0" in outputs("worker") or "codes 0 137 0" in outputs("worker"))
+    check("agents know their limit", "Your container has 0.5 GB of RAM" in seen())
+    def limit(gb): return http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"memory": gb})[0]
+    check("so can the human", limit(1) == 200 and ram("worker") == 1 and limit(0.01) == 400 and agents()["worker"]["memory"] == 1)
+
     # The human answers and stops
     m = told("children are working")
     human("thanks", [m["id"]])
@@ -329,6 +339,7 @@ def main():
     wait("background tasks survive it", lambda: any(b.endswith("outlived the hub") for b in results_of()))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
     wait("a new container is set up", lambda: "/setup-ran" in sh("docker", "exec", worker, "ls", "/setup-ran", "/start-ran", check=False))
+    check("with its RAM limit", ram("worker") == 1)
     check("cron and ssh use the durable home", ":/home/agent:" in sh("docker", "exec", worker, "getent", "passwd", "root"))
     check("with its cron jobs", "0 0 * * * true" in sh("docker", "exec", worker, "crontab", "-l", check=False))
 
@@ -356,6 +367,8 @@ def main():
     check("valid requests to the model API", not http(API)[1]["problems"], http(API)[1]["problems"])
 
 
+if sh("docker", "ps", "-aq", "--filter", "name=^hubtest-"):
+    sys.exit("There are containers named hubtest-* from a run with --keep. Remove them first, or this run would use them.")
 try:
     main()
 finally:

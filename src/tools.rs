@@ -45,12 +45,13 @@ pub fn definitions() -> Vec<BetaTool> {
         ),
         (
             "configure_agent",
-            "Change a child's daily budget, disk limit or model. If its budget ran out, it continues right away. A new model \
+            "Change a child's daily budget, disk limit, RAM limit or model. If its budget ran out, it continues right away. A new model \
              is used from its next run on.",
             json!({
                 "name": {"type": "string"},
                 "daily_budget": {"type": "number", "description": "USD per day, including its own children."},
                 "disk": {"type": "number", "description": "GB for its home directory and installed packages."},
+                "memory": {"type": "number", "description": "GB of RAM for its container. Applies right away."},
                 "model": {"type": "string", "description": "One of the listed models, or \"default\"."},
             }),
             vec!["name"],
@@ -136,6 +137,7 @@ struct ConfigureAgent {
     name: String,
     daily_budget: Option<f64>,
     disk: Option<f64>,
+    memory: Option<f64>,
     model: Option<String>,
 }
 
@@ -233,8 +235,12 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
         "configure_agent" => {
             let i: ConfigureAgent = parse(input)?;
             let child = db.child(me.id, &i.name)?;
-            ensure!(i.daily_budget.is_some() || i.disk.is_some() || i.model.is_some(), "give a daily_budget, disk or model");
-            ensure!(i.daily_budget.into_iter().chain(i.disk).all(|x| x > 0.0), "limits must be positive");
+            let limits = [i.daily_budget, i.disk, i.memory];
+            ensure!(i.model.is_some() || limits.iter().any(Option::is_some), "give a daily_budget, disk, memory or model");
+            ensure!(limits.iter().flatten().all(|x| *x > 0.0), "limits must be positive");
+            if let Some(gb) = i.memory {
+                docker::set_memory(hub, child.id, Some(gb)).await?;
+            }
             if let Some(name) = &i.model {
                 db.set_model(child.id, models::named(hub, name)?)?;
                 hub.wake.notify_one();
@@ -363,7 +369,7 @@ pub fn overview(hub: &Hub, id: i64) -> Result<String> {
             None => "never ran".into(),
         };
         lines.push(format!(
-            "{}: {state}, model {}, {} open messages, ${:.2} of ${:.2} spent today, {:.2} of {} GB disk, {last}",
+            "{}: {state}, model {}, {} open messages, ${:.2} of ${:.2} spent today, {:.2} of {} GB disk, {} GB RAM, {last}",
             hub.db.path(a.id)?[above..].join("/"),
             models::of(hub, a)?.map_or("none".into(), |(m, _)| m.name),
             hub.db.open_count(a.id)?,
@@ -371,6 +377,7 @@ pub fn overview(hub: &Hub, id: i64) -> Result<String> {
             a.budget,
             hub.disk_used(a.id),
             a.disk_limit,
+            hub.memory_limit(a),
         ));
     }
     Ok(lines.join("\n"))
