@@ -517,6 +517,14 @@ impl Db {
         Ok(messages)
     }
 
+    /// Messages from the human that the agent has seen, but after which it did not post anything to the human.
+    pub fn unanswered(&self, agent: i64) -> Result<Vec<i64>> {
+        let sql = "SELECT id FROM messages WHERE to_id = ?1 AND via = 'human' AND delivered_at IS NOT NULL
+                   AND id > (SELECT coalesce(max(id), 0) FROM messages WHERE from_id = ?1 AND to_id IS NULL AND to_url IS NULL)
+                   ORDER BY id";
+        self.query(sql, [agent], |r| r.get(0))
+    }
+
     pub fn undelivered(&self, to: i64) -> Result<i64> {
         let sql = "SELECT count(*) FROM messages WHERE to_id = ?1 AND delivered_at IS NULL AND handled_at IS NULL";
         Ok(self.query(sql, [to], |r| r.get(0))?[0])

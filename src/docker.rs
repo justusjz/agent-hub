@@ -186,6 +186,25 @@ pub async fn exec(hub: &Hub, id: i64, program: &[&str], stdin: &str) -> Result<S
     Ok(String::from_utf8_lossy(&out.stdout).into())
 }
 
+/// Reads a file in the agent's container. Relative paths start in the home directory.
+pub async fn read_file(hub: &Hub, agent: &Agent, path: &str, max: u64) -> Result<Vec<u8>> {
+    ensure(hub, agent).await?;
+    let path = path.strip_prefix("~/").unwrap_or(path);
+    let out = Command::new("docker")
+        .args(["exec", "-w", "/home/agent", &container(hub, agent.id), "timeout", "20"])
+        .args(["head", "-c", &(max + 1).to_string(), "--", path])
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !out.status.success() {
+        bail!("cannot read the file: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    if out.stdout.len() as u64 > max {
+        bail!("the file is larger than {} MB", max >> 20);
+    }
+    Ok(out.stdout)
+}
+
 /// Runs a short bash script for the hub in the agent's container. Returns the combined output and exit code.
 pub async fn bash(hub: &Hub, agent: &Agent, script: &str, secs: u64) -> Result<(String, i32)> {
     ensure(hub, agent).await?;

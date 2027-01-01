@@ -76,7 +76,7 @@ class Handler(BaseHTTPRequestHandler):
                 for id, script in found[-1:]:
                     turns = turns + fill(json.loads(script), int(id))
         if "This is a test of the connection" in json.dumps(r["messages"][0]):
-            turns = [[["list_agents", {}]]]
+            turns = [[["post_message", {"to": "parent", "body": "Red" if "image/png" in json.dumps(r["messages"][0]) else "?"}]]]
         turn, stop, tokens = turns[0] if turns else [], "end_turn", 1000
         if isinstance(turn, dict):
             if "error" in turn:

@@ -33,6 +33,18 @@ pub fn definitions() -> Vec<BetaTool> {
             vec![],
         ),
         (
+            "view_image",
+            "Look at an image file (PNG, JPEG, GIF or WebP), such as a screenshot, in your container or in that of a \
+             descendant. Large images are shrunk, so small text may become unreadable: then look at a region. An image costs up \
+             to 1600 tokens. Secrets in images are not hidden.",
+            json!({
+                "path": {"type": "string"},
+                "region": {"type": "array", "items": {"type": "integer"}, "description": "Show only this part: [x, y, width, height] in pixels of the original image."},
+                "agent": {"type": "string", "description": "Path of a descendant, such as \"child\" or \"child/grandchild\"."},
+            }),
+            vec!["path"],
+        ),
+        (
             "create_agent",
             "Create a child agent with its own container and memory. It starts when you post it a message.",
             json!({
@@ -185,7 +197,7 @@ struct Search {
     limit: Option<i64>,
 }
 
-fn parse<T: DeserializeOwned>(input: Value) -> Result<T> {
+pub fn parse<T: DeserializeOwned>(input: Value) -> Result<T> {
     Ok(serde_json::from_value(input)?)
 }
 
@@ -202,10 +214,7 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
     match tool {
         "bash" => {
             let i: Bash = parse(input)?;
-            let mut target = me.clone();
-            for name in i.agent.iter().flat_map(|path| path.split('/')) {
-                target = db.child(target.id, name)?;
-            }
+            let target = descendant(hub, me, i.agent.as_deref())?;
             crate::task::run(hub, me, &target, i.command).await
         }
         "wait" => {
@@ -322,6 +331,15 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
 pub fn inbox_urls(hub: &Hub, i: &Inbox) -> String {
     let token = &i.token;
     format!("internal: {}/inbox/{token}\npublic: {}/inbox/{token}", hub.cfg.internal_url, hub.cfg.public_url)
+}
+
+/// The agent with this path below `me`, or `me`.
+pub fn descendant(hub: &Hub, me: &Agent, path: Option<&str>) -> Result<Agent> {
+    let mut agent = me.clone();
+    for name in path.iter().flat_map(|path| path.split('/')) {
+        agent = hub.db.child(agent.id, name)?;
+    }
+    Ok(agent)
 }
 
 async fn post_to_url(hub: &Hub, me: &Agent, p: &Post) -> Result<String> {

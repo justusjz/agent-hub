@@ -304,12 +304,34 @@ def main():
     # RAM
     def ram(name): return int(sh("docker", "inspect", "-f", "{{.HostConfig.Memory}}", box(name))) / 2**30
     check("the default RAM limit", ram("worker") == 2 and agents()["worker"]["memory"] == 2)
-    human(script([["configure_agent", {"name": "worker", "memory": 0.5}], post("worker", script([bash("head -c 1500m /dev/zero | tail | wc -c; echo codes ${PIPESTATUS[*]}")], [FINISH]))], [FINISH]))
+    human(script([["configure_agent", {"name": "worker", "memory": 0.5}], post("worker", script([FINISH]))], [FINISH]))
     wait("a parent can change it in the running container", lambda: ram("worker") == 0.5)
-    wait("a command that needs more is killed", lambda: "codes 141 137 0" in outputs("worker") or "codes 0 137 0" in outputs("worker"))
+    killed = sh("docker", "exec", box("worker"), "bash", "-c", "head -c 1500m /dev/zero | tail | wc -c; echo ${PIPESTATUS[1]}")
+    check("a command that needs more is killed", killed.endswith("137"), killed)
+    wait("the change is over", lambda: "Your container has 0.5 GB of RAM" in seen())
     check("agents know their limit", "Your container has 0.5 GB of RAM" in seen())
     def limit(gb): return http(f"{HUB}/api/agents/{agents()['worker']['id']}/limits", {"memory": gb})[0]
     check("so can the human", limit(1) == 200 and ram("worker") == 1 and limit(0.01) == 400 and agents()["worker"]["memory"] == 1)
+
+    # Images
+    draw = ("import struct, zlib; w, h = 3000, 2000; c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d)); "
+            "open('shot.png', 'wb').write(b'\\x89PNG\\r\\n\\x1a\\n' + c(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress((b'\\0' + b'\\0\\x80\\0' * w) * h)) + c(b'IEND', b''))")
+    human(script([post("worker", script([bash(f'python -c "{draw}"')], [["view_image", {"path": "~/shot.png"}], ["view_image", {"path": "shot.png", "region": [0, 0, 300, 200]}],
+                  ["view_image", {"path": "MEMORY.md"}], ["view_image", {"path": "/dev/zero"}], ["view_image", {"path": "none.png"}]], [FINISH]))], [FINISH]))
+    wait("an agent looks at an image", lambda: "3000x2000 pixels. Shrunk to 1" in outputs("worker") and "You see 300x200 pixels" in outputs("worker"))
+    wait("bad images are refused", lambda: all(t in outputs("worker") for t in ["not an image", "larger than 30 MB", "No such file"]))
+    shown = [c for r in http(API)[1]["requests"] for m in r["messages"] if isinstance(m["content"], list) for b in m["content"] if b["type"] == "tool_result" and isinstance(b["content"], list) for c in b["content"]]
+    check("the model gets the image", any(c["type"] == "image" and base64.b64decode(c["source"]["data"]).startswith(b"\x89PNG") for c in shown), str(shown)[:300])
+    human(script([["view_image", {"path": "shot.png", "agent": "worker"}]], [FINISH]))
+    wait("its parent can see it too", lambda: "3000x2000 pixels" in outputs("root"))
+
+    # Answers that are not posted. The scripted model always ends with the text "ok".
+    asked = human(script([FINISH]))
+    wait("the last text becomes the answer", lambda: any(m["body"] == "ok" and m["refs"] == [asked] for m in inbox()))
+    asked = human(script([post("parent", "posted answer"), FINISH]))
+    wait("unless there was one", lambda: told("posted answer") and outcomes("root")[0] == "done")
+    time.sleep(1)
+    check("so there is no second one", not any(asked in m["refs"] for m in inbox()))
 
     # The human answers and stops
     m = told("children are working")

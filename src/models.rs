@@ -1,9 +1,9 @@
 //! Model providers and models, managed in the web UI. Every agent runs on the model chosen for it,
 //! or on the default one.
 
-use crate::{Hub, config, db::Agent, tools};
+use crate::{Hub, config, db::Agent, images, tools};
 use anthropic::types::beta::messages::{
-    BetaCacheControl, BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaTextBlockParam,
+    BetaCacheControl, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaTextBlockParam,
     BetaThinkingConfigAdaptive, BetaThinkingDisplayMode, MessageCreateParams,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -106,8 +106,8 @@ impl Model {
     }
 
     /// A request with everything that is the same in every run.
-    pub fn request(&self, provider: &Provider, first: String) -> Result<MessageCreateParams> {
-        let mut params = MessageCreateParams::new(&self.api_name, [BetaMessageParam::user(first)], MAX_TOKENS)
+    pub fn request(&self, provider: &Provider, first: BetaMessageParam) -> Result<MessageCreateParams> {
+        let mut params = MessageCreateParams::new(&self.api_name, [first], MAX_TOKENS)
             // The first breakpoint is shared by all agents, the second one moves along with the run.
             .system([BetaTextBlockParam::new(SYSTEM).cache_control(BetaCacheControl::ephemeral())])
             .cache_control(BetaCacheControl::ephemeral());
@@ -182,13 +182,18 @@ pub async fn available(hub: &Hub, provider: i64) -> Result<Vec<String>> {
 pub async fn test(hub: &Hub, id: i64) -> Result<String> {
     let model = hub.db.model(id)?;
     let provider = hub.db.provider(model.provider_id)?;
-    let text = "This is a test of the connection. Call the tool list_agents, and nothing else.";
-    let params = model.request(&provider, text.into())?;
+    let text = "This is a test of the connection. Call the tool post_message once, to \"parent\", with the colour of this \
+                square in English as the body. Do nothing else.";
+    let first = BetaMessageParam::user(vec![images::red()?.into(), BetaContentBlockParam::text(text)]);
+    let params = model.request(&provider, first)?;
     let client = provider.client()?;
     let call = async { client.beta().messages().create(&params).await };
     let reply = tokio::time::timeout(Duration::from_secs(60), call).await.context("no answer within 60 seconds")??;
-    ensure!(reply.tool_uses().next().is_some(), "the model answered, but did not call a tool as it was told to");
-    Ok("It works, including tool calls.".into())
+    // The message is not really sent.
+    let call = reply.tool_uses().next().context("the model answered, but did not call a tool as it was told to")?;
+    let answer = serde_json::to_value(&call.input)?["body"].as_str().unwrap_or_default().to_lowercase();
+    ensure!(answer.contains("red"), "tools work, but the model does not see images: it called a red square {answer:?}");
+    Ok("It works, including tools and images.".into())
 }
 
 /// Takes over the model from the environment variables when there is none yet.

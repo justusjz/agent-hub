@@ -2,8 +2,8 @@
 
 use crate::{
     Hub,
-    db::Agent,
-    docker,
+    db::{Agent, From},
+    docker, images,
     log::Log,
     models::{self, MAX_TOKENS, Model},
     notes::MEMORY_SHOWN,
@@ -42,8 +42,9 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
     let log = Log::create(&hub, me.id, run)?;
     log.add("hub", &[BetaContentBlockParam::text(&first)])?;
 
-    let mut params = model.request(&provider, first)?;
+    let mut params = model.request(&provider, BetaMessageParam::user(first))?;
     let mut cut_off = 0;
+    let mut images = 0;
     let mut context_full = false;
     loop {
         if let Some(a) = hub.db.over_budget(me.id)? {
@@ -70,8 +71,20 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
                 // Commands next to each other run at the same time. Everything else runs in order,
                 // because creating an agent and posting to it often come together.
                 for group in calls.chunk_by(|a, b| a.name == "bash" && b.name == "bash") {
+                    images += group.iter().filter(|c| c.name == "view_image").count();
                     let results = group.iter().map(|call| async {
                         let input = serde_json::to_value(&call.input)?;
+                        if call.name == "view_image" {
+                            let result = if images <= images::MAX_COUNT {
+                                images::view(&hub, &me, input).await
+                            } else {
+                                Err(anyhow!("you can look at {} images in one run. Save what you know, and end the run", images::MAX_COUNT))
+                            };
+                            return Ok(match result {
+                                Ok((image, text)) => call.result(images::content(image, secrets::hide(&hub, me.id, text)?)).into(),
+                                Err(e) => call.error_result(secrets::hide(&hub, me.id, format!("{e:#}"))?).into(),
+                            });
+                        }
                         anyhow::Ok(match tools::run(&hub, &me, &call.name, input).await {
                             Ok(text) => call.result(secrets::hide(&hub, me.id, text)?).into(),
                             Err(e) => call.error_result(secrets::hide(&hub, me.id, format!("{e:#}"))?).into(),
@@ -83,6 +96,9 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             }
             Some(BetaStopReason::EndTurn | BetaStopReason::StopSequence) => {
                 finished = true;
+                if !context_full {
+                    answer_human(&hub, &me, &reply)?; // otherwise, the fresh run will answer
+                }
                 if !reply.content.is_empty() {
                     params = params.add_message(reply);
                 }
@@ -127,6 +143,24 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 }
 
 /// Everything an agent knows when it wakes up.
+/// Models like to answer in their last text instead of posting it, which nobody would see. If the human
+/// wrote and got no answer yet, the text is the answer. Parents get none, because every message wakes them.
+fn answer_human(hub: &Hub, me: &Agent, reply: &BetaMessage) -> Result<()> {
+    if me.parent_id.is_some() {
+        return Ok(());
+    }
+    let texts = reply.content.iter().filter_map(|b| match b {
+        BetaContentBlock::Text(t) => Some(t.text.trim()),
+        _ => None,
+    });
+    let text = texts.collect::<Vec<_>>().join("\n\n");
+    let unanswered = hub.db.unanswered(me.id)?;
+    if !text.is_empty() && !unanswered.is_empty() {
+        hub.post(From::Agent(me.id), None, &secrets::hide(hub, me.id, text)?, &unanswered)?;
+    }
+    Ok(())
+}
+
 async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<String> {
     let db = &hub.db;
     // Read inside the container: on the host, MEMORY.md could be a symlink to the hub's own files.

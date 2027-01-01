@@ -51,7 +51,7 @@ fn readable(who: &str, block: &Value) -> (String, String) {
         "tool_result" => {
             let title = if block["is_error"] == true { "error" } else { "result" };
             let content = match block["content"].as_array() {
-                Some(parts) => parts.iter().map(|p| string(&p["text"])).collect::<Vec<_>>().join("\n"),
+                Some(parts) => parts.iter().filter(|p| p["type"] == "text").map(|p| string(&p["text"])).collect::<Vec<_>>().join("\n"),
                 None => string(&block["content"]),
             };
             (title.into(), content)

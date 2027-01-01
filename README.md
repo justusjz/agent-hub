@@ -27,7 +27,7 @@ only carry requests and information. Messages between parent and child don't nee
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have twelve tools: `bash`, `wait`, `create_agent`, `configure_agent`,
+containers through the Docker socket. Agents have thirteen tools: `bash`, `wait`, `view_image`, `create_agent`, `configure_agent`,
 `destroy_agent`, `share_secret`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_inbox` and `delete_inbox`.
 
@@ -50,7 +50,7 @@ The page *Models* lists providers, which are Anthropic or any endpoint compatibl
 models with prices. One model is the default. Agents see the enabled models and choose one for each child,
 and you can change the model of any agent on its page. An agent whose model is disabled uses the default one.
 
-*Test* sends a small request like those of agents. If a model does not know effort or thinking, set its
+Models must support tools and images. *Test* sends a small request like those of agents and checks both. If a model does not know effort or thinking, set its
 effort to "don't send". The share of cached input shows whether prompt caching works. Without it, long runs
 are several times as expensive. API keys are stored in `hub.db`. Claude Opus 5.6 requires 30-day data
 retention in your Anthropic organization.
@@ -128,6 +128,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 | `src/models.rs` | Providers, models and how requests to them look |
 | `src/log.rs` | Log files |
 | `src/secrets.rs` | Storing secrets and hiding them from the model |
+| `src/images.rs` | Showing images to agents |
 | `src/notes.rs` | Showing an agent's memory and notes in the web UI |
 | `src/disk.rs` | Disk limits |
 | `src/db.rs`, `src/schema.sql` | All state |
