@@ -61,6 +61,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/models/{id}/delete", post(delete_model))
         .route("/providers", post(save_provider))
         .route("/providers/{id}/delete", post(delete_provider))
+        .route("/providers/{id}/models", get(available_models))
         .route("/runs/{id}", get(run))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
@@ -266,6 +267,10 @@ async fn save_provider(State(hub): S, Json(mut p): Json<Provider>) -> Reply {
 async fn delete_provider(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
     hub.db.delete_provider(id).map_err(bad)?;
     Ok(Json(json!({})))
+}
+
+async fn available_models(State(hub): S, Path(id): Path<i64>) -> Reply {
+    Ok(Json(json!(models::available(&hub, id).await.map_err(bad)?)))
 }
 
 async fn save_model(State(hub): S, Json(m): Json<Model>) -> Reply {

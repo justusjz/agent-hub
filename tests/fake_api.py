@@ -45,6 +45,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        if self.path.startswith("/v1/models"):
+            if (self.headers["authorization"], self.headers["x-api-key"]) != ("Bearer second-key", "second-key"):
+                return self.reply(401, {})
+            return self.reply(200, {"object": "list", "data": [{"id": "other-model"}, {"id": "claude-haiku-5-5"}, {"id": "cheap-model", "owned_by": "x"}]})
         with lock:
             self.reply(200, {"requests": requests, "problems": problems})
 

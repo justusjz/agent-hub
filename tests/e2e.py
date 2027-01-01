@@ -279,6 +279,7 @@ def main():
     model = {"provider_id": provider["id"], "name": "cheap", "api_name": "cheap-model", "description": "for routine work", "input": 0.1,
              "cache_read": 0.01, "cache_write": 0.1, "output": 0.5, "effort": "", "context_limit": 50000, "enabled": True}
     model["id"] = http(HUB + "/api/models", model)[1]["id"]
+    check("a provider lists its models", http(f"{HUB}/api/providers/{provider['id']}/models")[1] == ["cheap-model", "claude-haiku-5-5", "other-model"])
     check("keys are not shown", "second-key" not in json.dumps(models()) and len(models()["providers"]) == 2)
     check("the default model cannot be disabled", http(HUB + "/api/models", {**first["models"][0], "enabled": False})[0] == 400)
     check("a model can be tested", http(f"{HUB}/api/models/{model['id']}/test", {})[1]["result"].startswith("It works"))

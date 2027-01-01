@@ -183,19 +183,27 @@ function editProvider(p) {
 function editModel(provider, m, known) {
   const number = value => input({ type: 'number', step: 'any', min: 0, required: true, value: value ?? '' })
   const apiName = input({ value: m?.api_name || '', required: true, autofocus: true })
+  // Suggestions from the provider. Any other name can be typed as well.
+  const offered = el('datalist', { id: 'offered' })
+  const note = el('span', { className: 'dim' }, 'Loading the list of models …')
+  apiName.setAttribute('list', 'offered')
+  api(`/providers/${provider.id}/models`).then(names => {
+    offered.append(...names.map(value => el('option', { value })))
+    note.textContent = `${names.length} models available. Type to search.`
+  }).catch(e => { note.textContent = `Type the name, the provider does not list its models (${e.message})` })
   const name = input({ value: m?.name || '', placeholder: 'the same' })
   const description = input({ value: m?.description || '', placeholder: 'cheap, for simple routine work' })
   const price = { input: number(m?.input), cache_read: number(m?.cache_read), cache_write: number(m?.cache_write), output: number(m?.output) }
   const effort = select([['', `don't send (also no thinking)`], ...['low', 'medium', 'high', 'xhigh', 'max'].map(x => [x, x])], m?.effort ?? 'medium')
   const limit = number(m?.context_limit ?? 150000)
-  apiName.onchange = () => {
+  apiName.oninput = () => {
     const k = known.find(k => k.name === apiName.value.trim())
     if (!k) return
     for (const x in price) price[x].value = +k.price[x].toFixed(4)
     limit.value = k.context_limit
   }
   openForm(m ? 'Change ' + m.name : 'New model of ' + provider.name, 'Budgets are calculated from these prices, in USD per million tokens.', [
-    field('Name at the provider', apiName), field('Name for agents', name), field('What agents should use it for', description),
+    el('label', {}, 'Name at the provider', apiName, offered, note), field('Name for agents', name), field('What agents should use it for', description),
     el('div', { className: 'pair' }, field('Input', price.input), field('Output', price.output), field('Cache read', price.cache_read), field('Cache write', price.cache_write)),
     field('Effort', effort), field('Start with a fresh context after this many tokens', limit),
   ], () => api('/models', {

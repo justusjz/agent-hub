@@ -48,6 +48,6 @@ dialog { width: min(32rem, 92vw); background: var(--bg); color: var(--text); bor
 dialog form { display: grid; gap: .6rem; }
 dialog p { margin: 0; }
 label { display: grid; gap: .2rem; font-size: .85rem; color: var(--dim); }
-label > * { font-size: 15px; }
+label > input, label > select, label > textarea { font-size: 15px; }
 .pair { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; }
 td.actions button { margin-right: .75rem; font-size: .85rem; }

@@ -163,6 +163,21 @@ pub fn named(hub: &Hub, name: &str) -> Result<Option<i64>> {
     }
 }
 
+/// The names of the models that a provider offers. Not through the SDK, because compatible endpoints
+/// often describe their models differently. The names are in the same place everywhere.
+pub async fn available(hub: &Hub, provider: i64) -> Result<Vec<String>> {
+    let p = hub.db.provider(provider)?;
+    let base = if p.url.is_empty() { "https://api.anthropic.com" } else { &p.url };
+    let request = hub.http.get(format!("{base}/v1/models?limit=1000")).header("anthropic-version", "2023-06-01");
+    let request = if p.url.is_empty() { request } else { request.bearer_auth(&p.key) };
+    let reply = request.header("x-api-key", &p.key).send().await?.error_for_status()?;
+    let reply: serde_json::Value = serde_json::from_str(&reply.text().await?).context("the answer is not JSON")?;
+    let list = reply["data"].as_array().context("the answer has no list of models")?;
+    let mut names: Vec<_> = list.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    names.sort();
+    Ok(names)
+}
+
 /// Makes a tiny request that looks like a real one, to find out whether the provider accepts it.
 pub async fn test(hub: &Hub, id: i64) -> Result<String> {
     let model = hub.db.model(id)?;
