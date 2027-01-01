@@ -1,5 +1,5 @@
 'use strict'
-// Views: #  #m<message>  #agents  #a<agent>  #r<run>. All text goes through textContent.
+// Views: #  #m<message>  #agents  #a<agent>  #r<run>  #models. All text goes through textContent.
 
 const $ = id => document.getElementById(id)
 const main = $('main')
@@ -9,11 +9,35 @@ function el(tag, props = {}, ...children) {
   e.append(...children.filter(c => c !== null && c !== undefined && c !== false))
   return e
 }
+const div = (className, ...children) => el('div', { className }, ...children)
 const link = (href, text) => el('a', { href }, text)
-const button = (text, onclick) => el('button', { type: 'button', className: 'link', onclick }, text)
+const button = (text, onclick, className = 'link') => el('button', { type: 'button', className, onclick }, text)
+const clock = t => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 const time = t => new Date(t * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-const gb = a => `${a.disk.toFixed(1)} of ${a.disk_limit} GB`
 const usd = x => '$' + x.toFixed(2)
+
+function day(t) {
+  const midnight = new Date().setHours(0, 0, 0, 0)
+  const days = Math.round((midnight - new Date(t * 1000).setHours(0, 0, 0, 0)) / 86400000)
+  return days === 0 ? 'Today' : days === 1 ? 'Yesterday' : new Date(t * 1000).toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' })
+}
+
+/// A bar that shows how much of a limit is used.
+function meter(used, limit) {
+  const share = Math.min(1, used / limit)
+  const fill = el('i')
+  fill.style.width = share * 100 + '%'
+  return el('span', { className: 'meter' + (share > .8 ? ' high' : '') }, fill)
+}
+
+let toastTimer
+/// Without a duration, it stays until the next one.
+function toast(text, { bad = false, seconds = 5 } = {}) {
+  clearTimeout(toastTimer)
+  $('toast').textContent = text
+  $('toast').className = text ? 'on' + (bad ? ' bad' : '') : ''
+  if (text && seconds) toastTimer = setTimeout(() => toast(''), seconds * 1000)
+}
 
 async function api(path, body) {
   const r = await fetch('/api' + path, body === undefined ? {} : {
@@ -27,18 +51,74 @@ async function api(path, body) {
 
 /// Runs an action, then refreshes. Errors are shown instead of lost.
 async function act(f) {
-  try { await f(); await show(true) } catch (e) { $('status').textContent = e.message }
+  try { await f(); await show(true) } catch (e) { if (e.message !== 'Log in first') toast(e.message, { bad: true }) }
 }
 
 function login(failed) {
-  $('composer').hidden = true
+  $('composer').hidden = $('today').hidden = true
+  document.body.classList.add('out')
   if (main.querySelector('.login') && !failed) return
   const password = el('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password', ariaLabel: 'Password' })
   main.replaceChildren(el('form', {
-    className: 'login',
-    onsubmit: e => { e.preventDefault(); act(() => api('/login', { password: password.value })) },
-  }, password, el('button', {}, 'Log in'), failed && el('span', { className: 'warn' }, 'Wrong password')))
+    className: 'login card',
+    onsubmit: e => { e.preventDefault(); act(async () => { await api('/login', { password: password.value }); document.body.classList.remove('out') }) },
+  }, el('h1', {}, 'Welcome back'), password, el('button', { className: 'primary' }, 'Log in'), failed && el('span', { className: 'warn' }, 'Wrong password')))
   password.focus()
+}
+
+// --- formatted text ---
+
+/// The Markdown that models like to write, as elements. Never HTML, because agents are not trusted.
+function markdown(text) {
+  const out = []
+  const lines = text.split('\n')
+  const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
+  for (let i = 0; i < lines.length;) {
+    const l = lines[i]
+    let m
+    if (/^\s*```/.test(l)) {
+      const code = []
+      for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i])
+      i++
+      out.push(el('pre', {}, code.join('\n')))
+    } else if ((m = l.match(/^#{1,6} (.*)/))) {
+      out.push(el('h3', {}, ...inline(m[1])))
+      i++
+    } else if (l.includes('|') && /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] || '') && lines[i + 1].includes('|')) {
+      const rows = [el('tr', {}, ...cells(l).map(c => el('th', {}, ...inline(c))))]
+      for (i += 2; i < lines.length && lines[i].includes('|'); i++) rows.push(el('tr', {}, ...cells(lines[i]).map(c => el('td', {}, ...inline(c)))))
+      out.push(div('scroll', el('table', {}, ...rows)))
+    } else if (/^\s*([-*•]|\d+[.)]) /.test(l)) {
+      const ordered = /^\s*\d/.test(l)
+      const list = el(ordered ? 'ol' : 'ul', ordered ? { start: parseInt(l) } : {})
+      for (; i < lines.length && (m = lines[i].match(/^(\s*)(?:([-*•])|\d+[.)]) (.*)/)) && (m[1] || !m[2] === ordered); i++) {
+        const item = el('li', {}, ...inline(m[3]))
+        if (m[1].length > 1) item.className = 'nested'
+        list.append(item)
+      }
+      out.push(list)
+    } else if (!l.trim()) i++
+    else {
+      const p = el('p', {}, ...inline(l))
+      for (i++; i < lines.length && lines[i].trim() && !/^\s*(```|[-*•] |\d+[.)] |#{1,6} |\|)/.test(lines[i]); i++) p.append(el('br'), ...inline(lines[i]))
+      out.push(p)
+    }
+  }
+  return div('text rich', ...out)
+}
+
+function inline(text) {
+  const out = []
+  let end = 0
+  for (const m of text.matchAll(/`([^`]+)`|\*\*(.+?)\*\*|\[([^\]]+)\]\((https?:[^\s)]+)\)|(https?:\/\/[^\s<>"]*[^\s<>".,;:!?)\]'])|(?<![\w*])\*([^\s*](?:[^*]*[^\s*])?)\*(?![\w*])/g)) {
+    out.push(text.slice(end, m.index))
+    end = m.index + m[0].length
+    const to = m[4] || m[5]
+    out.push(m[1] ? el('code', {}, m[1]) : m[2] ? el('b', {}, ...inline(m[2])) : m[6] ? el('i', {}, m[6])
+      : el('a', { href: to, target: '_blank', rel: 'noreferrer' }, m[3] || to))
+  }
+  out.push(text.slice(end))
+  return out.filter(x => x !== '')
 }
 
 // --- messages ---
@@ -48,7 +128,7 @@ let replyTo = new Set()
 
 function showRefs() {
   $('refs').replaceChildren(...[...replyTo].map(id =>
-    el('span', {}, `re #${id} `, button('remove', () => { replyTo.delete(id); showRefs() }))))
+    el('span', { className: 'chip' }, 'Reply to #' + id, button('✕', () => { replyTo.delete(id); showRefs() }))))
 }
 
 function message(m, names) {
@@ -57,27 +137,39 @@ function message(m, names) {
   const from = mine ? 'you' : m.from_id ? agent(m.from_id) : m.via
   const inbox = m.from_id && m.via ? ` (${m.via})` : ''
   const to = names && (m.to_url || (m.to_id ? agent(m.to_id) : 'human') + inbox)
-  return el('article', { id: 'm' + m.id, className: `message ${mine ? 'mine' : ''} ${!mine && !names && !m.handled_at ? 'open' : ''}` },
-    el('div', { className: 'meta' },
-      link('#m' + m.id, '#' + m.id),
-      el('span', {}, to ? `${from} to ${to}` : from),
-      el('span', {}, time(m.created_at)),
-      ...m.refs.map(r => link('#m' + r, `re #${r}`)),
-      (mine || names) && !m.handled_at && el('span', {}, 'open'),
+  const open = !m.handled_at
+  const waiting = open && !mine && !names
+  return el('article', { id: 'm' + m.id, className: `message ${mine ? 'mine' : ''} ${waiting ? 'open' : ''}` },
+    div('meta',
+      el('b', {}, to ? `${from} → ${to}` : from),
+      ...m.refs.map(r => link('#m' + r, `↩ #${r}`)),
+      names && open && el('span', { className: 'chip' }, 'open')),
+    mine ? div('text', m.body) : markdown(m.body),
+    div('meta foot',
+      link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, names ? time(m.created_at) : clock(m.created_at)),
+      mine && !names && el('span', {}, open ? 'not finished yet' : '✓ finished'),
       !names && !mine && el('span', { className: 'actions' },
-        !m.handled_at && button('Done', () => act(() => api(`/messages/${m.id}/done`, {}))),
-        button('Reply', () => { replyTo.add(m.id); showRefs(); $('body').focus() }))),
-    el('div', { className: 'text' }, m.body))
+        waiting && button('Done', () => act(() => api(`/messages/${m.id}/done`, {}))),
+        button('Reply', () => { replyTo.add(m.id); showRefs(); $('body').focus() }))))
 }
 
-async function showMessages(target) {
+async function showMessages(target, agents) {
   for (const m of await api('/messages')) messages.set(m.id, m)
   // Follow links to messages that are further back.
   while (target && !messages.has(target) && Math.min(...messages.keys()) > target) if (!await older()) break
   const list = [...messages.values()].sort((a, b) => a.id - b.id)
-  const more = list.length >= 100 && button('Show older messages', () => act(older))
-  if (!list.length) return [el('p', { className: 'dim' }, 'No messages yet. Tell root what you need.')]
-  return [more, ...list.map(m => message(m))]
+  const more = list.length >= 100 && button('Show older messages', () => act(older), 'older')
+  const root = agents.find(a => a.parent_id === null)
+  const working = root?.running && div('working', el('i'), el('i'), el('i'), el('span', {}, 'root is working'))
+  if (!list.length) return [div('empty', el('h1', {}, 'What should your agents do?'),
+    el('p', {}, 'Write to root, the agent at the top. It creates others for whatever you need and keeps you informed.')), working]
+  const out = [more]
+  let last
+  for (const m of list) {
+    if (day(m.created_at) !== last) out.push(div('day', last = day(m.created_at)))
+    out.push(message(m))
+  }
+  return [...out, working]
 }
 
 async function older() {
@@ -94,41 +186,46 @@ $('composer').onsubmit = e => {
     await api('/messages', { body, refs: [...replyTo] })
     for (const id of replyTo) if (messages.has(id)) messages.get(id).handled_at = 1
     $('body').value = ''
+    grow()
     replyTo.clear()
     showRefs()
     followEnd = true
   })
 }
+const grow = () => { const b = $('body'); b.style.height = 'auto'; b.style.height = b.scrollHeight + 2 + 'px' }
+$('body').oninput = grow
 $('body').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) $('composer').requestSubmit() }
 
 // --- agents ---
 
-const state = a => a.state === 'stopped' ? 'stopped' : a.running ? 'running' : 'idle'
+const state = a => a.state === 'active' ? a.running ? 'running' : 'idle' : a.state
+const badge = a => el('span', { className: 'state ' + state(a) }, state(a))
 const cell = (...c) => el('td', {}, ...c)
-const table = (head, rows) => el('div', { className: 'scroll' }, el('table', {},
-  el('tr', {}, ...head.map(h => el('th', {}, h))), ...rows))
+const table = (head, rows) => div('scroll', el('table', {}, el('tr', {}, ...head.map(h => el('th', {}, h))), ...rows))
+const section = (title, action, ...content) => el('section', { className: 'card' }, div('title', el('h2', {}, title), action), ...content)
 
-async function showAgents() {
-  const agents = await api('/agents')
-  const rows = []
-  const walk = (parent, depth) => {
-    for (const a of agents.filter(a => a.parent_id === parent)) {
-      const name = cell(link('#a' + a.id, a.name))
-      name.style.paddingLeft = depth * 1.25 + 'rem'
-      rows.push(el('tr', {}, name,
-        el('td', { className: a.state === 'stopped' ? 'warn' : '' }, state(a)),
-        cell(String(a.open)), cell(`${usd(a.spent)} of ${usd(a.budget)}`), cell(gb(a))))
-      walk(a.id, depth + 1)
-    }
+async function showAgents(agents) {
+  const tree = parent => {
+    const children = agents.filter(a => a.parent_id === parent)
+    return children.length > 0 && el('ul', { className: parent === null ? 'tree' : '' }, ...children.map(a => el('li', {},
+      el('a', { className: 'agent', href: '#a' + a.id },
+        el('span', { className: 'dot ' + state(a), title: state(a) }),
+        el('span', { className: 'who' }, el('b', {}, a.name), el('small', {}, [state(a), a.model].filter(Boolean).join(' · '))),
+        a.open > 0 && el('span', { className: 'chip', title: 'Messages it has not finished' }, String(a.open), el('span', {}, 'open')),
+        el('span', { className: 'use' }, el('small', {}, usd(a.spent), el('span', {}, ` of ${usd(a.budget)}`)), meter(a.spent, a.budget))),
+      tree(a.id))))
   }
-  walk(null, 0)
-  return [table(['Agent', 'State', 'Open messages', 'Spent today (UTC)', 'Disk'], rows)]
+  const running = agents.filter(a => a.running).length
+  return [
+    div('head', el('h1', {}, 'Agents'), el('span', { className: 'dim' }, `${agents.length} in total, ${running} running. Costs are for today (UTC).`)),
+    el('section', { className: 'card' }, tree(null)),
+  ]
 }
 
-const limit = (id, name, question, old) => el('button', { onclick: () => {
-  const value = parseFloat(prompt(question, old))
-  if (value > 0) act(() => api(`/agents/${id}/limits`, { [name]: value }))
-} }, `Change ${name} limit`)
+const changeLimit = (a, name, title, hint, old) => {
+  const value = input({ type: 'number', step: 'any', min: 0, required: true, value: old, autofocus: true })
+  openForm(title, hint, [field(name === 'disk' ? 'GB' : 'USD per day', value)], () => api(`/agents/${a.id}/limits`, { [name]: +value.value }))
+}
 
 // A form in a dialog, because the page behind it is redrawn all the time. `save` can fail.
 function openForm(title, hint, fields, save) {
@@ -142,7 +239,7 @@ function openForm(title, hint, fields, save) {
     } catch (e) { error.textContent = e.message }
   } },
     el('h1', {}, title), hint && el('p', { className: 'dim' }, hint), ...fields, error,
-    el('div', { className: 'row' }, el('button', {}, 'Save'), el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'))))
+    el('div', { className: 'row' }, button('Cancel', () => dialog.close(), 'quiet'), el('button', { className: 'primary' }, 'Save'))))
   dialog.onclose = () => dialog.remove()
   document.body.append(dialog)
   dialog.showModal()
@@ -204,7 +301,7 @@ function editModel(provider, m, known) {
   }
   openForm(m ? 'Change ' + m.name : 'New model of ' + provider.name, 'Budgets are calculated from these prices, in USD per million tokens.', [
     el('label', {}, 'Name at the provider', apiName, offered, note), field('Name for agents', name), field('What agents should use it for', description),
-    el('div', { className: 'pair' }, field('Input', price.input), field('Output', price.output), field('Cache read', price.cache_read), field('Cache write', price.cache_write)),
+    div('pair', field('Input', price.input), field('Output', price.output), field('Cache read', price.cache_read), field('Cache write', price.cache_write)),
     field('Effort', effort), field('Start with a fresh context after this many tokens', limit),
   ], () => api('/models', {
     id: m?.id || 0, provider_id: provider.id, api_name: apiName.value.trim(), name: name.value.trim() || apiName.value.trim(),
@@ -219,31 +316,31 @@ async function showModels() {
   const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
   const row = (p, m) => {
     const u = usage[m.id]
-    return el('tr', { className: m.enabled && p.enabled ? '' : 'dim' },
-      cell(m.name, m.is_default && el('b', {}, ' (default)'), !m.enabled && ' (disabled)', m.description && el('div', { className: 'dim' }, m.description)),
-      cell(`$${m.input} / $${m.output}`), cell(m.effort || '–'),
-      cell(u ? `${usd(u.cost)}, ${Math.round(u.cached * 100)}% cached` : '–'),
-      el('td', { className: 'actions' },
+    return div('model' + (m.enabled && p.enabled ? '' : ' dim'),
+      div('name', el('b', {}, m.name), m.is_default && el('span', { className: 'chip' }, 'default'), !m.enabled && el('span', { className: 'chip off' }, 'disabled')),
+      m.description && div('dim', m.description),
+      div('meta', el('span', {}, `$${m.input} in, $${m.output} out`), el('span', {}, m.effort ? `${m.effort} effort` : 'no effort setting'),
+        u && el('span', {}, `${usd(u.cost)} in 7 days`),
+        u && el('span', { className: u.cached < .3 && u.calls > 20 ? 'warn' : '' }, `${Math.round(u.cached * 100)}% of input cached`)),
+      div('meta',
         button('Change', () => editModel(p, m, known)),
         button('Test', async () => {
-          $('status').textContent = `Testing ${m.name} …`
-          try { $('status').textContent = m.name + ': ' + (await api(`/models/${m.id}/test`, {})).result } catch (e) { alert(`${m.name}: ${e.message}`); $('status').textContent = '' }
+          toast(`Testing ${m.name} …`, { seconds: 0 })
+          try { toast(`${m.name}: ${(await api(`/models/${m.id}/test`, {})).result}`) } catch (e) { toast(`${m.name}: ${e.message}`, { bad: true, seconds: 20 }) }
         }),
         !m.is_default && button('Make default', change(`/models/${m.id}/default`)),
         !m.is_default && button(m.enabled ? 'Disable' : 'Enable', change('/models', { ...m, enabled: !m.enabled })),
         !m.is_default && button('Delete', remove(`/models/${m.id}/delete`, m.name))))
   }
   return [
-    !models.length && el('p', {}, 'Agents need a model to run. Add a provider, and then a model. The first model becomes the default.'),
-    ...providers.flatMap(p => [
-      el('h2', { className: p.enabled ? '' : 'dim' }, p.name, !p.enabled && ' (disabled)'),
-      el('div', { className: 'meta' }, p.url || 'api.anthropic.com', button('Change', () => editProvider(p)),
+    div('head', el('h1', {}, 'Models'), el('span', { className: 'dim' }, 'Prices in USD per million tokens.'), button('Add provider', () => editProvider(), 'quiet')),
+    !models.length && div('empty', el('h1', {}, 'Agents need a model'), el('p', {}, 'Add a provider, and then a model. The first model becomes the default.')),
+    ...providers.map(p => el('section', { className: 'card' + (p.enabled ? '' : ' disabled') },
+      div('title', el('h2', {}, p.name, ' ', !p.enabled && el('span', { className: 'chip off' }, 'disabled')), el('button', { className: 'quiet', onclick: () => editModel(p, null, known) }, 'Add model')),
+      div('meta', el('span', {}, p.url || 'api.anthropic.com'), button('Change', () => editProvider(p)),
         button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
-      table(['Model', 'Input / output', 'Effort', 'Last 7 days', ''], models.filter(m => m.provider_id === p.id).map(m => row(p, m))),
-      el('p', {}, el('button', { onclick: () => editModel(p, null, known) }, 'Add model')),
-    ]),
-    el('p', {}, el('button', { onclick: () => editProvider() }, 'Add provider')),
+      ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),
   ]
 }
 
@@ -254,46 +351,55 @@ async function changeModel(a) {
     () => api(`/agents/${a.id}/model`, { model_id: model.value ? +model.value : null }))
 }
 
-async function showAgent(id) {
-  const [d, agents] = await Promise.all([api('/agents/' + id), api('/agents')])
+/// The path of an agent, with links to those above it.
+function crumbs(path, id, agents) {
+  const ids = []
+  for (let a = agents.find(a => a.id === id); a; a = agents.find(b => b.id === a.parent_id)) ids.unshift(a.id)
+  return path.split('/').flatMap((name, i) => [i > 0 && el('span', { className: 'dim' }, ' / '), ids[i] && ids[i] !== id ? link('#a' + ids[i], name) : name])
+}
+
+async function showAgent(id, agents) {
+  const d = await api('/agents/' + id)
   const a = agents.find(a => a.id === id) || d.agent
+  const alive = a.state !== 'destroyed'
   const names = new Map(agents.map(a => [a.id, a.name]))
   names.set(id, d.agent.name)
+  const tile = (title, value, change, ...more) => div('tile', el('small', {}, title), el('b', {}, value), ...more, button('Change', change))
   return [
-    el('h1', {}, d.path),
-    el('p', {}, el('span', { className: a.state === 'active' ? '' : 'warn' }, a.state === 'destroyed' ? 'destroyed' : state(a)),
-      a.spent !== undefined && `, model ${d.model || 'none'}, spent ${usd(a.spent)} of ${usd(a.budget)} today, disk ${gb(a)}`),
-    a.state !== 'destroyed' && el('div', { className: 'row' },
-      a.state === 'stopped'
-        ? el('button', { onclick: () => act(() => api(`/agents/${id}/start`, {})) }, 'Start')
-        : el('button', { onclick: () => act(() => api(`/agents/${id}/stop`, {})) }, 'Stop'),
-      el('button', { onclick: () => act(() => changeModel(a)) }, 'Change model'),
-      limit(id, 'budget', 'Budget in USD per day, including descendants:', a.budget),
-      limit(id, 'disk', 'Disk limit in GB:', a.disk_limit)),
-    a.state !== 'destroyed' && el('h2', {}, 'Secrets'),
-    ...(a.state === 'destroyed' ? [] : d.secrets).map(s => el('div', { className: 'meta' }, s, el('button', { className: 'link', onclick: () => {
-      if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
-    } }, 'Delete'))),
-    a.state !== 'destroyed' && el('p', {}, el('button', { onclick: () => act(() => addSecret(id)) }, 'Add secret')),
-    el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
-    d.tasks.length > 0 && el('h2', {}, 'Running commands'),
-    d.tasks.length > 0 && table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(time(t.started_at)), cell(t.command.slice(0, 200))))),
-    d.inboxes.length > 0 && el('h2', {}, 'Inboxes'),
-    d.inboxes.length > 0 && table(['Name', 'Description'], d.inboxes.map(i => el('tr', {}, cell(i.name), cell(i.description)))),
-    el('h2', {}, 'Runs'), table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
-      cell(link('#r' + r.id, time(r.started_at))), cell(r.outcome || 'running'), cell(String(r.calls)), cell(usd(r.cost))))),
-    el('h2', {}, 'Messages, newest first'), ...d.messages.map(m => message(m, names)),
+    div('head', el('h1', {}, ...crumbs(d.path, id, agents)), badge(a),
+      alive && (a.state === 'stopped'
+        ? button('Start', () => act(() => api(`/agents/${id}/start`, {})), 'primary')
+        : button('Stop', () => act(() => api(`/agents/${id}/stop`, {})), 'quiet'))),
+    alive && div('tiles',
+      tile('Model', d.model || 'none', () => act(() => changeModel(a))),
+      tile('Spent today', `${usd(a.spent)} of ${usd(a.budget)}`, () => changeLimit(a, 'budget', 'Budget of ' + a.name, 'Includes all agents below it.', a.budget), meter(a.spent, a.budget)),
+      tile('Disk', `${a.disk.toFixed(1)} of ${a.disk_limit} GB`, () => changeLimit(a, 'disk', 'Disk limit of ' + a.name, 'Above it, the agent and its container are stopped.', a.disk_limit), meter(a.disk, a.disk_limit))),
+    section('Brief', null, markdown(d.agent.brief)),
+    alive && section('Secrets', button('Add secret', () => act(() => addSecret(id)), 'quiet'),
+      d.secrets.length ? div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s, button('✕', () => {
+        if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
+      })))) : el('p', { className: 'dim' }, 'None. The agent can use secrets but never sees them.')),
+    d.tasks.length > 0 && section('Running commands', null, table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(clock(t.started_at)), cell(el('code', {}, t.command.slice(0, 200))))))),
+    d.inboxes.length > 0 && section('Inboxes', null, table(['Name', 'For'], d.inboxes.map(i => el('tr', {}, cell(el('b', {}, i.name)), cell(i.description))))),
+    section('Runs', null, d.runs.length ? table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
+      cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running')),
+      cell(r.calls), cell(usd(r.cost))))) : el('p', { className: 'dim' }, 'It has not run yet.')),
+    el('h2', { className: 'apart' }, 'Messages, newest first'), ...d.messages.map(m => message(m, names)),
   ]
 }
 
-async function showRun(id) {
-  const { log } = await api('/runs/' + id)
-  const out = [el('h1', {}, 'Run ' + id)]
+async function showRun(id, agents) {
+  const { log, agent, path } = await api('/runs/' + id)
+  const out = [div('head', el('h1', {}, ...crumbs(path, 0, agents), el('span', { className: 'dim' }, ' / '), `run ${id}`), link('#a' + agent, 'Show agent'))]
   if (!log) return [...out, el('p', { className: 'dim' }, 'This run has no log.')]
   // Titles look like "=== 12:34:56 bash ===". Times are UTC.
-  const parts = log.split(/^=== (\d\d:\d\d:\d\d .*) ===$/m)
-  for (let i = 1; i < parts.length; i += 2)
-    out.push(el('div', { className: 'meta' }, el('span', { className: parts[i].endsWith(' error') ? 'warn' : '' }, parts[i])), el('pre', {}, parts[i + 1].trim()))
+  const parts = log.split(/^=== (\d\d:\d\d:\d\d) (.*) ===$/m)
+  for (let i = 1; i < parts.length; i += 3) {
+    const [at, title, body] = [parts[i], parts[i + 1], parts[i + 2].trim()]
+    const kind = ['hub', 'agent', 'thinking', 'result', 'error'].includes(title) ? title : 'call'
+    out.push(div('step ' + kind, div('meta', el('b', {}, title), el('span', {}, at)),
+      kind === 'agent' || kind === 'thinking' ? markdown(body) : el('pre', {}, body)))
+  }
   return out
 }
 
@@ -302,6 +408,7 @@ async function showRun(id) {
 let shown = ''       // the current view's data, to redraw only on changes
 let followEnd = true // keep the newest message in view
 let turn = 0
+let offline = false
 let ready = false    // whether we know that there is a model
 
 async function show(force) {
@@ -312,17 +419,24 @@ async function show(force) {
   }
   const [, kind, id] = location.hash.match(/^#([a-z]*)(\d*)$/) || [, '', '']
   const isMessages = kind === '' || kind === 'm'
-  const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents() : kind === 'a' ? await showAgent(+id)
-    : kind === 'r' ? await showRun(+id) : await showMessages(+id)
+  const agents = await api('/agents')
+  const view = kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
+    : kind === 'r' ? await showRun(+id, agents) : await showMessages(+id, agents)
   if (mine !== turn) return // the user has moved on
-  $('status').textContent = ''
+  if (offline) { offline = false; toast('Connected again') }
   $('composer').hidden = !isMessages
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isMessages ? '' : kind === 'models' ? '#models' : '#agents')))
+  const root = agents.find(a => a.parent_id === null)
+  $('today').hidden = !root
+  if (root) $('today').replaceChildren(el('span', {}, el('b', {}, usd(root.spent)), ' today'), meter(root.spent, root.budget))
   const next = el('main', {}, ...view.filter(Boolean))
   if (!force && next.innerHTML === shown) return
   const atEnd = innerHeight + scrollY >= document.body.scrollHeight - 40
   shown = next.innerHTML
-  main.replaceChildren(...next.childNodes)
+  // Parts that did not change stay, which keeps selected text and scroll positions. Not on pages
+  // whose buttons hold data that may have changed.
+  const old = isMessages || kind === 'r' ? [...main.children] : []
+  main.replaceChildren(...[...next.children].map((e, i) => old[i]?.isEqualNode(e) ? old[i] : e))
   if (kind === 'm') {
     const m = $('m' + id)
     m?.classList.add('target')
@@ -332,7 +446,10 @@ async function show(force) {
   followEnd = false
 }
 
-const refresh = how => show(how).catch(e => { $('status').textContent = e.message })
+const refresh = how => show(how).catch(e => {
+  if (e instanceof TypeError) { offline = true; e = new Error('The hub cannot be reached') }
+  if (e.message !== 'Log in first') toast(e.message, { bad: true, seconds: 0 })
+})
 onhashchange = () => { followEnd = !location.hash; refresh('moved') }
 setInterval(() => { if (!document.hidden) refresh() }, 3000)
 refresh('moved')

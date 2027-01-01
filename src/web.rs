@@ -159,6 +159,7 @@ async fn agents(State(hub): S) -> Reply {
         v["running"] = hub.is_running(a.id).into();
         v["open"] = hub.db.open_count(a.id)?.into();
         v["disk"] = hub.disk_used(a.id).into();
+        v["model"] = models::of(&hub, &a)?.map(|(m, _)| m.name).into();
         v["spent"] = hub.db.spent_today(a.id)?.into();
         list.push(v);
     }
@@ -182,7 +183,8 @@ async fn agent(State(hub): S, Path(id): Path<i64>) -> Reply {
 async fn run(State(hub): S, Path(id): Path<i64>) -> Reply {
     // A run that ended before it started, for example without budget, has no log.
     let log = std::fs::read(docker::log_file(&hub, id)?).unwrap_or_default();
-    Ok(Json(json!({"log": String::from_utf8_lossy(&log)})))
+    let (agent, _) = hub.db.run(id)?;
+    Ok(Json(json!({"agent": agent, "path": hub.db.path(agent)?.join("/"), "log": String::from_utf8_lossy(&log)})))
 }
 
 async fn stop(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> Reply {
