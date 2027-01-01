@@ -32,9 +32,10 @@ button { font: inherit; cursor: pointer; border: 1px solid var(--line); border-r
 button.link { border: 0; background: none; padding: 0; color: var(--accent); font-size: inherit; }
 #composer { position: sticky; bottom: 0; background: var(--bg); border-top: 1px solid var(--line); display: grid; grid-template-columns: 1fr auto; gap: .5rem; }
 #composer[hidden] { display: none; }
+#composer .side { display: flex; flex-direction: column; gap: .5rem; }
 #refs { grid-column: 1 / -1; display: flex; gap: .75rem; font-size: .85rem; }
 #refs:empty { display: none; }
-textarea, input { font: inherit; width: 100%; padding: .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); resize: vertical; }
+textarea, input, select { font: inherit; width: 100%; padding: .5rem; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); resize: vertical; }
 .login { max-width: 20rem; margin: 20vh auto; display: grid; gap: .5rem; }
 .scroll { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }

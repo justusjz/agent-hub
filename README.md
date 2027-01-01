@@ -51,8 +51,8 @@ The default model, Claude Opus 5.6, requires 30-day data retention in your Anthr
 
 ## Secrets
 
-Never send passwords or tokens in a message, because messages go to the model provider. Open the page of the
-agent that needs one and press *Add secret*. It becomes a file in that agent's `~/secrets`, and the agent is
+Never send passwords or tokens in a message, because messages go to the model provider. Press
+*Add secret* next to the message box or on an agent's page, and choose the agent that needs it. It becomes a file in that agent's `~/secrets`, and the agent is
 told its name. The hub replaces the values of all secrets in everything the model reads and in the logs.
 
 This prevents accidents. It does not stop an agent that was manipulated: it can use the secret, so it can

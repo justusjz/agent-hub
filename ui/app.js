@@ -131,7 +131,12 @@ const limit = (id, name, question, old) => el('button', { onclick: () => {
 } }, `Change ${name} limit`)
 
 // A dialog, because the page behind it is redrawn all the time.
-const addSecret = (id, path) => {
+async function addSecret(id) {
+  const agents = new Map((await api('/agents')).map(a => [a.id, a]))
+  const path = a => a.parent_id === null ? a.name : path(agents.get(a.parent_id)) + '/' + a.name
+  const options = [...agents.values()].map(a => [path(a), a.id]).sort(([a], [b]) => a < b ? -1 : 1)
+  const agent = el('select', { ariaLabel: 'Agent' }, ...options.map(([path, value]) => el('option', { value }, path)))
+  agent.value = id ?? options[0][1] // root is always the first
   const name = el('input', { placeholder: 'Name, e.g. GITHUB_TOKEN', required: true, autocomplete: 'off', spellcheck: false })
   // No spell checker, because some browsers send the text to a server for that.
   const value = el('textarea', { placeholder: 'Value', rows: 5, required: true, autocomplete: 'off', spellcheck: false })
@@ -139,19 +144,22 @@ const addSecret = (id, path) => {
   const dialog = el('dialog', {}, el('form', { onsubmit: async e => {
     e.preventDefault()
     try {
-      await api(`/agents/${id}/secrets`, { name: name.value.trim(), value: value.value })
+      await api(`/agents/${agent.value}/secrets`, { name: name.value.trim(), value: value.value })
       dialog.close()
-      refresh()
+      await refresh()
+      $('status').textContent = 'Secret saved'
     } catch (e) { error.textContent = e.message }
   } },
-    el('h1', {}, 'New secret for ' + path),
+    el('h1', {}, 'New secret'),
     el('p', { className: 'dim' }, `Stored in the agent's folder ~/secrets. The agent is told the name, and can use the value but does not see it.`),
-    name, value, error,
+    agent, name, value, error,
     el('div', { className: 'row' }, el('button', {}, 'Save'), el('button', { type: 'button', onclick: () => dialog.close() }, 'Cancel'))))
   dialog.onclose = () => dialog.remove()
   document.body.append(dialog)
   dialog.showModal()
+  name.focus()
 }
+$('secret').onclick = () => act(() => addSecret())
 
 async function showAgent(id) {
   const [d, agents] = await Promise.all([api('/agents/' + id), api('/agents')])
@@ -172,7 +180,7 @@ async function showAgent(id) {
     ...(a.state === 'destroyed' ? [] : d.secrets).map(s => el('div', { className: 'meta' }, s, el('button', { className: 'link', onclick: () => {
       if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
     } }, 'Delete'))),
-    a.state !== 'destroyed' && el('p', {}, el('button', { onclick: () => addSecret(id, d.path) }, 'Add secret')),
+    a.state !== 'destroyed' && el('p', {}, el('button', { onclick: () => act(() => addSecret(id)) }, 'Add secret')),
     el('h2', {}, 'Brief'), el('div', { className: 'text' }, d.agent.brief),
     d.tasks.length > 0 && el('h2', {}, 'Running commands'),
     d.tasks.length > 0 && table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(time(t.started_at)), cell(t.command.slice(0, 200))))),
