@@ -303,6 +303,7 @@ def main():
     check("a provider can be deleted", len(models()["providers"]) == 1 and details("evil")["model"] == "other-model")
 
     # RAM
+    check("agents leave the CPU to the hub", sh("docker", "inspect", "-f", "{{.HostConfig.CpuShares}}", box("root")).strip() == "64")
     def ram(name): return int(sh("docker", "inspect", "-f", "{{.HostConfig.Memory}}", box(name))) / 2**30
     check("the default RAM limit", ram("worker") == 2 and agents()["worker"]["memory"] == 2)
     human(script([["configure_agent", {"name": "worker", "memory": 0.5}], post("worker", script([FINISH]))], [FINISH]))

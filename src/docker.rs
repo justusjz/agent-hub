@@ -15,6 +15,10 @@ const KEEP: usize = 15_000;
 /// Change this when containers get different mounts or options, so that old ones are replaced.
 const LAYOUT: &str = "agent-hub.layout=2";
 
+/// Of the CPU, when there is not enough for everyone. The hub and everything else on the machine has 1024, so that
+/// it stays fast whatever the agents do. Agents can still use all that is left.
+const CPU_SHARES: &str = "64";
+
 fn container(hub: &Hub, id: i64) -> String {
     format!("{}-{id}", hub.cfg.agent_prefix)
 }
@@ -76,7 +80,7 @@ pub async fn ensure(hub: &Hub, agent: &Agent) -> Result<()> {
     let mut args: Vec<String> = [
         "run", "-d", "--init", "--restart", "unless-stopped", "--name", &name, "--hostname", &agent.name,
         "--label", "agent-hub", "--label", LAYOUT, "--network", &c.agent_network,
-        "--memory", &memory, "--memory-swap", &swap, "--cpus", &c.agent_cpus, "--pids-limit", "1024",
+        "--memory", &memory, "--memory-swap", &swap, "--cpus", &c.agent_cpus, "--cpu-shares", CPU_SHARES, "--pids-limit", "1024",
         "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
     ]
     .map(String::from)
@@ -99,7 +103,7 @@ fn memory(gb: f64) -> [String; 2] {
 }
 
 /// Changes how much RAM an agent can use, also in its running container.
-/// Without a new limit, this applies the current one.
+/// Without a new limit, this applies the current one, and the CPU shares to containers from before there were any.
 pub async fn set_memory(hub: &Hub, id: i64, new: Option<f64>) -> Result<()> {
     let _lock = hub.docker_lock.lock().await;
     let gb = new.unwrap_or(hub.memory_limit(&hub.db.agent(id)?));
@@ -107,7 +111,7 @@ pub async fn set_memory(hub: &Hub, id: i64, new: Option<f64>) -> Result<()> {
         bail!("the RAM limit must be at least 0.25 GB");
     }
     let [ram, swap] = memory(gb);
-    match docker(&["update", "--memory", &ram, "--memory-swap", &swap, &container(hub, id)]).await {
+    match docker(&["update", "--cpu-shares", CPU_SHARES, "--memory", &ram, "--memory-swap", &swap, &container(hub, id)]).await {
         Err(e) if !e.to_string().to_lowercase().contains("no such") => return Err(e),
         _ => {} // a container that does not exist yet gets the limit when it is created
     }

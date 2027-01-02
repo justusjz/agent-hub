@@ -43,7 +43,7 @@ services:
       # DREAM_RUNS: 20          # runs after which an agent dreams, 0 for never
       # CONTEXT_SECONDS: 240    # of quiet, after which an agent takes notes and forgets the conversation
       # AGENT_MEMORY: 2g        # RAM per container, unless changed for an agent
-      # AGENT_CPUS: 2           # per container
+      # AGENT_CPUS: 2           # per container. When the CPU is busy, the hub always goes first
       # PARENT_URL: ""          # an inbox on another hub, if this hub's root has a parent there
 
   ntfy:
