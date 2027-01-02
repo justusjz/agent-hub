@@ -507,6 +507,15 @@ def main():
     wait("root can take a question back", lambda: day["id"] not in [m["id"] for m in opened()])
     check("there is no message 99999", http(HUB + "/api/messages/99999")[0] == 404)
 
+    # Two topics at once: in a new run, root still knows what was finished in the other one
+    one = human(script([post("parent", "noted about the other path"), FINISH]) + "\nWe dropped OpenAI on that path")
+    wait("the first topic is finished", lambda: told("noted about the other path") and outcomes("root")[0] == "done" and not agents()["root"]["running"])
+    human("The ticket is about removing OpenAI")
+    def fresh(): return [t for r in http(API)[1]["requests"] for t in [json.dumps(r["messages"][0])] if "The ticket is about removing OpenAI" in t.split("Your unfinished messages:")[-1]]
+    context = wait("root starts a run for the second", fresh)[0].split("Your unfinished messages:")[0].split("<recent-conversation-with-the-human>")[-1]
+    check("and sees both sides of the first", f'id=\\"#{one}\\"' in context and "We dropped OpenAI on that path" in context and 'to=\\"parent\\"' in context and "noted about the other path" in context, context[-1500:])
+    check("as well as what was said in calls", "Remember the milk." in context and "The build is green." in context)
+
     # Only what an agent posts is sent. The scripted model always ends with the text "ok".
     human(script([post("parent", "posted answer"), FINISH]))
     wait("an answer arrives", lambda: told("posted answer") and outcomes("root")[0] == "done")

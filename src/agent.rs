@@ -17,6 +17,9 @@ use anthropic::{
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 
+/// How much of the conversation with the human root sees in every run: messages, characters of all together and of each.
+const RECENT: (i64, usize, usize) = (60, 40_000, 3000);
+
 /// How a run ended.
 pub enum Outcome {
     Done,
@@ -210,11 +213,15 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
         s += &format!("\n<background-tasks>\n{tasks}\n</background-tasks>\n");
     }
     if me.parent_id.is_none() && hub.cfg.parent_url.is_none() {
+        let recent = recent(hub, me)?;
+        if !recent.is_empty() {
+            s += &format!("\n<recent-conversation-with-the-human>\n{recent}\n</recent-conversation-with-the-human>\n");
+        }
         let unanswered = db.unanswered()?;
         if !unanswered.is_empty() {
             s += "\n<unanswered-by-the-human>\n";
             for m in unanswered.iter().rev().take(50).rev() {
-                let start: String = m.body.chars().take(150).collect();
+                let start: String = m.body.chars().take(300).collect();
                 let kind = if m.question.is_some() { "question" } else { "news" };
                 s += &format!("#{} {kind}, {}: {}\n", m.id, crate::time(m.created_at), start.replace('\n', " "));
             }
@@ -231,6 +238,23 @@ async fn context(hub: &Hub, me: &Agent, model: &Model) -> Result<(String, Vec<Me
         s += "(none)\n";
     }
     Ok((s, open))
+}
+
+/// The end of the conversation between root and the human, over all topics, oldest first. Without it, root would only
+/// know the topic of the message that woke it.
+fn recent(hub: &Hub, me: &Agent) -> Result<String> {
+    let (count, all, each) = RECENT;
+    let (mut messages, mut length) = (vec![], 0);
+    for m in hub.db.with_human(me.id, count)? {
+        let text = hub.render_up_to(me, &m, each, false)?;
+        length += text.chars().count();
+        if length > all {
+            break;
+        }
+        messages.push(text);
+    }
+    messages.reverse();
+    Ok(messages.join("\n"))
 }
 
 /// Saves what the call cost. Returns the size of the context so far, in tokens.

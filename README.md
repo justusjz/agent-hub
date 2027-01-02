@@ -59,7 +59,8 @@ The page *Home* works like a call, just in writing. It does not show the convers
 
 The box below is for everything else, also for many questions at once, such as "yes to everything about the server, and
 drop the rest". Root then takes them off the page, as it does with those that are outdated. If you want to know something
-from earlier, ask root. The records are still on root's page under *Agents*: the last 100 messages, and what was said in calls.
+from earlier, ask root. In every run, it sees the last 60 messages between you, or as many as fit into 40,000 characters, over
+all topics, and its own notes. It can search the rest. The records are still on root's page under *Agents*: the last 100 messages, and what was said in calls.
 
 ## Models
 
