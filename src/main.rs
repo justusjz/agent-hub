@@ -1,6 +1,7 @@
 //! agent-hub: a tree of agents, the messages between them, and one container each.
 
 mod agent;
+mod claude;
 mod config;
 mod db;
 mod disk;
@@ -66,6 +67,7 @@ pub struct Hub {
     calls: Mutex<HashMap<i64, voice::Call>>,
     /// Ids of providers that don't work at the moment. 0: no model is enabled.
     api_down: Mutex<HashSet<i64>>,
+    claude: claude::Sessions,
 }
 
 #[tokio::main]
@@ -89,9 +91,11 @@ async fn main() -> Result<()> {
         docker_lock: Default::default(),
         calls: Default::default(),
         api_down: Default::default(),
+        claude: Default::default(),
         cfg,
     });
     models::import(&hub)?;
+    claude::serve(hub.clone()).await?;
     if let Err(e) = docker::update(&hub).await {
         eprintln!("updating the agent image: {e:#}");
     }

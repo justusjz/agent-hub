@@ -1,7 +1,7 @@
 //! Model providers and models, managed in the web UI. Every agent runs on the model chosen for it,
 //! or on the default one.
 
-use crate::{Hub, config, db::Agent, images, tools};
+use crate::{Hub, claude, config, db::Agent, images, tools};
 use anthropic::types::beta::messages::{
     BetaCacheControl, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaTextBlockParam,
     BetaThinkingConfigAdaptive, BetaThinkingDisplayMode, MessageCreateParams,
@@ -13,7 +13,7 @@ use std::time::Duration;
 /// Low enough that the SDK allows it without streaming, and retries the whole request on errors.
 pub const MAX_TOKENS: i64 = 20_000;
 
-const SYSTEM: &str = include_str!("prompt.md");
+pub const SYSTEM: &str = include_str!("prompt.md");
 const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ pub struct Provider {
     #[serde(default)]
     pub id: i64,
     pub name: String,
-    /// Empty: Anthropic itself.
+    /// Empty: Anthropic itself. `claude::URL`: no API, but Claude Code with its own login.
     pub url: String,
     /// Never sent to the browser. Empty when changing a provider: keep the old one.
     #[serde(skip_serializing, default)]
@@ -81,8 +81,12 @@ pub fn list_price(model: &str) -> Option<Price> {
 impl Provider {
     pub fn check(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "the provider needs a name");
-        ensure!(self.url.is_empty() || self.url.starts_with("http"), "the URL must start with https:// or http://");
+        ensure!(self.url.is_empty() || self.is_claude_code() || self.url.starts_with("http"), "the URL must start with https:// or http://");
         Ok(())
+    }
+
+    pub fn is_claude_code(&self) -> bool {
+        self.url == claude::URL
     }
 
     pub fn client(&self) -> Result<anthropic::Client> {
@@ -167,6 +171,9 @@ pub fn named(hub: &Hub, name: &str) -> Result<Option<i64>> {
 /// often describe their models differently. The names are in the same place everywhere.
 pub async fn available(hub: &Hub, provider: i64) -> Result<Vec<String>> {
     let p = hub.db.provider(provider)?;
+    if p.is_claude_code() {
+        return Ok(KNOWN.iter().map(|k| k.0.to_string()).collect());
+    }
     let base = if p.url.is_empty() { "https://api.anthropic.com" } else { &p.url };
     let request = hub.http.get(format!("{base}/v1/models?limit=1000")).header("anthropic-version", "2023-06-01");
     let request = if p.url.is_empty() { request } else { request.bearer_auth(&p.key) };
@@ -184,14 +191,19 @@ pub async fn test(hub: &Hub, id: i64) -> Result<String> {
     let provider = hub.db.provider(model.provider_id)?;
     let text = "This is a test of the connection. Call the tool post_message once, to \"parent\", with the colour of this \
                 square in English as the body. Do nothing else.";
-    let first = BetaMessageParam::user(vec![images::red()?.into(), BetaContentBlockParam::text(text)]);
-    let params = model.request(&provider, first)?;
-    let client = provider.client()?;
-    let call = async { client.beta().messages().create(&params).await };
-    let reply = tokio::time::timeout(Duration::from_secs(60), call).await.context("no answer within 60 seconds")??;
+    let first = vec![images::red()?.into(), BetaContentBlockParam::text(text)];
+    let call = async {
+        if provider.is_claude_code() {
+            return claude::test(hub, &model, first).await;
+        }
+        let params = model.request(&provider, BetaMessageParam::user(first))?;
+        let reply = provider.client()?.beta().messages().create(&params).await?;
+        reply.tool_uses().next().map(|call| Ok(serde_json::to_value(&call.input)?)).transpose()
+    };
+    let input = tokio::time::timeout(Duration::from_secs(60), call).await.context("no answer within 60 seconds")??;
     // The message is not really sent.
-    let call = reply.tool_uses().next().context("the model answered, but did not call a tool as it was told to")?;
-    let answer = serde_json::to_value(&call.input)?["body"].as_str().unwrap_or_default().to_lowercase();
+    let input = input.context("the model answered, but did not call a tool as it was told to")?;
+    let answer = input["body"].as_str().unwrap_or_default().to_lowercase();
     ensure!(answer.contains("red"), "tools work, but the model does not see images: it called a red square {answer:?}");
     Ok("It works, including tools and images.".into())
 }

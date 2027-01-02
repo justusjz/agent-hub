@@ -693,13 +693,29 @@ $('secret').onclick = () => act(() => addSecret())
 
 // --- models ---
 
+/// Stands in place of a URL, see claude.rs.
+const CLAUDE_CODE = 'claude-code'
+
 function editProvider(p) {
   const name = input({ value: p?.name || '', required: true, placeholder: 'Anthropic' })
   const url = input({ value: p?.url || '', placeholder: 'https://api.anthropic.com' })
   const key = input({ type: 'password', autocomplete: 'new-password', required: !p, placeholder: p ? 'unchanged' : '' })
-  openForm(p ? 'Change ' + p.name : 'New provider', 'Anthropic, or any endpoint that is compatible with its API.',
-    [field('Name', name), field('URL, without /v1/messages. Empty for Anthropic itself', url), field('API key', key)],
-    () => api('/providers', { id: p?.id || 0, name: name.value.trim(), url: url.value.trim(), key: key.value, enabled: p?.enabled ?? true }))
+  const kind = select([['', 'API with a key'], [CLAUDE_CODE, 'Claude Code with your subscription']], p?.url === CLAUDE_CODE ? CLAUDE_CODE : '')
+  const forApi = [field('URL, without /v1/messages. Empty for Anthropic itself', url), field('API key', key)]
+  const note = el('p', { className: 'dim' }, 'Run "claude setup-token" on your computer, put the token into .env as CLAUDE_CODE_OAUTH_TOKEN, and start the hub again.')
+  kind.onchange = () => {
+    const code = kind.value === CLAUDE_CODE
+    for (const e of forApi) e.hidden = code
+    note.hidden = !code
+    key.required = !p && !code
+    if (url.value === CLAUDE_CODE) url.value = ''
+    name.placeholder = code ? 'Claude Code' : 'Anthropic'
+  }
+  kind.onchange()
+  // An existing provider keeps its kind, because an API needs a key.
+  openForm(p ? 'Change ' + p.name : 'New provider', 'Anthropic, any endpoint that is compatible with its API, or Claude Code.',
+    [!p && field('Kind', kind), field('Name', name), ...forApi, note],
+    () => api('/providers', { id: p?.id || 0, name: name.value.trim(), url: kind.value || url.value.trim(), key: kind.value ? '' : key.value, enabled: p?.enabled ?? true }))
 }
 
 function editModel(provider, m, known) {
@@ -724,7 +740,8 @@ function editModel(provider, m, known) {
     for (const x in price) price[x].value = +k.price[x].toFixed(4)
     limit.value = k.context_limit
   }
-  openForm(m ? 'Change ' + m.name : 'New model of ' + provider.name, 'Budgets are calculated from these prices, in USD per million tokens.', [
+  openForm(m ? 'Change ' + m.name : 'New model of ' + provider.name, 'Budgets are calculated from these prices, in USD per million tokens.'
+    + (provider.url === CLAUDE_CODE ? ' With a subscription you do not pay them, but they keep budgets working as a limit.' : ''), [
     el('label', {}, 'Name at the provider', apiName, offered, note), field('Name for agents', name), field('What agents should use it for', description),
     div('pair', field('Input', price.input), field('Output', price.output), field('Cache read', price.cache_read), field('Cache write', price.cache_write)),
     field('Effort', effort), field('Start with a fresh context after this many tokens', limit),
@@ -752,7 +769,7 @@ function editVoice(voices, v) {
 }
 
 async function showModels() {
-  const { providers, models, usage, known, voice, voices, voice_cost } = await api('/models')
+  const { providers, models, usage, known, voice, voices, voice_cost, claude_code } = await api('/models')
   const change = (path, body) => () => act(() => api(path, body || {}))
   const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
   const row = (p, m) => {
@@ -778,7 +795,8 @@ async function showModels() {
     !models.length && div('empty', el('h1', {}, 'Agents need a model'), el('p', {}, 'Add a provider, and then a model. The first model becomes the default.')),
     ...providers.map(p => el('section', { className: 'card' + (p.enabled ? '' : ' disabled') },
       div('title', el('h2', {}, p.name, ' ', !p.enabled && el('span', { className: 'chip off' }, 'disabled')), el('button', { className: 'quiet', onclick: () => editModel(p, null, known) }, 'Add model')),
-      div('meta', el('span', {}, p.url || 'api.anthropic.com'), button('Change', () => editProvider(p)),
+      div('meta', el('span', {}, p.url === CLAUDE_CODE ? 'Claude Code with your subscription' : p.url || 'api.anthropic.com'),
+        p.url === CLAUDE_CODE && !claude_code && el('span', { className: 'warn' }, 'CLAUDE_CODE_OAUTH_TOKEN is missing in .env'), button('Change', () => editProvider(p)),
         button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
       ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),

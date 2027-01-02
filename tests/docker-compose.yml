@@ -3,7 +3,7 @@ services:
   hub:
     image: agent-hub-test
     ports: ["127.0.0.1:18080:8080"]
-    environment: {PUBLIC_URL: "http://127.0.0.1:18080", AGENT_IMAGE: agent-hub-agent, ANTHROPIC_BASE_URL: "http://fakeapi", AGENT_PREFIX: hubtest, RETRY_SECONDS: 1, DISK_CHECK_SECONDS: 1, AGENT_NETWORK: agents-test, DREAM_RUNS: "${DREAM_RUNS:-0}", CONTEXT_SECONDS: "${CONTEXT_SECONDS:-100000}"}
+    environment: {PUBLIC_URL: "http://127.0.0.1:18080", AGENT_IMAGE: agent-hub-agent, ANTHROPIC_BASE_URL: "http://fakeapi", CLAUDE_CODE_TEST_API: "http://fakeapi", CLAUDE_CODE_OAUTH_TOKEN: subscription-token, AGENT_PREFIX: hubtest, RETRY_SECONDS: 1, DISK_CHECK_SECONDS: 1, AGENT_NETWORK: agents-test, DREAM_RUNS: "${DREAM_RUNS:-0}", CONTEXT_SECONDS: "${CONTEXT_SECONDS:-100000}"}
   ntfy:
     ports: ["127.0.0.1:18081:80"]
   fakeapi:

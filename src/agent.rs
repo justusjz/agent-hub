@@ -1,7 +1,7 @@
 //! One run of an agent: from being woken to having nothing left to say. Its context carries on into the next one.
 
 use crate::{
-    Hub,
+    Hub, claude,
     db::{Agent, Message},
     docker, images,
     log::Log,
@@ -13,7 +13,7 @@ use crate::{
 use anthropic::{
     ApiErrorKind, CallError,
     error::ErrorCode,
-    types::beta::messages::{BetaContentBlock, BetaContentBlockParam, BetaMessage, BetaMessageParam, BetaStopReason},
+    types::beta::messages::{BetaContentBlock, BetaContentBlockParam, BetaMessageParam, BetaStopReason},
 };
 use anyhow::{Result, anyhow};
 use std::{collections::BTreeMap, sync::Arc};
@@ -39,7 +39,6 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
         return Ok(Outcome::OverBudget(a));
     }
     let Some((model, provider)) = models::of(&hub, &me)? else { return Ok(Outcome::NoModel) };
-    let api = provider.client()?;
     docker::ensure(&hub, &me).await?;
     let log = Log::create(&hub, me.id, run)?;
     // Nothing happened for a while, and soon the provider's cache would be gone.
@@ -65,8 +64,13 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
         saving = Some(true);
         first.push(BetaContentBlockParam::text(take_notes("It has been quiet for a while, so your context ends here.", true)));
     }
+    if provider.is_claude_code() {
+        return claude::run(&hub, &me, run, (&model, &provider), &log, context, first, saving).await;
+    }
     log.add("hub", &first)?;
 
+    let api = provider.client()?;
+    context.for_api()?;
     context.messages.push(BetaMessageParam::user(first));
     let mut params = model.request(&provider, BetaMessageParam::user(""))?;
     params.messages = context.messages.clone();
@@ -82,7 +86,9 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             Err(e) => return Err(e.into()),
         };
         hub.api_down.lock().unwrap().remove(&provider.id);
-        context.used = record(&hub, &me, run, &model, &reply)?;
+        let u = &reply.usage;
+        let tokens = [u.input_tokens, u.cache_read_input_tokens.unwrap_or(0), u.cache_creation_input_tokens.unwrap_or(0), u.output_tokens];
+        context.used = record(&hub, &me, run, &model, reply.model.as_ref(), tokens)?;
         log.add("agent", &reply.content)?;
         // The API sends empty text blocks but does not accept them.
         reply.content.retain(|b| !matches!(b, BetaContentBlock::Text(t) if t.text.is_empty()));
@@ -140,36 +146,15 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
             other => return Err(anyhow!("the model stopped with {other:?}: {:?}", reply.stop_details)),
         }
 
-        let full = context.used > model.context_limit || context.images >= images::MAX_COUNT;
-        // A message that came meanwhile keeps the context, unless it is full.
-        if finished && let Some(was_idle) = saving && (full || hub.db.undelivered(me.id)? == 0) {
-            memory::forget(&hub, me.id)?;
-            return Ok(if was_idle { Outcome::TookNotes } else { Outcome::ContextFull });
-        }
-        let new = hub.db.deliver(me.id, true)?;
-        if !new.is_empty() && saving.is_some() {
-            // If it is full, somebody has to look at the new messages in the next run.
-            saving = full.then_some(false);
-        }
-        let idle = finished && new.is_empty();
-        if idle && !full {
-            context.messages = params.messages;
-            context.save(&hub, me.id).await?;
-            return Ok(Outcome::Done);
-        }
-        for m in &new {
-            let text = secrets::hide(&hub, me.id, format!("New message:\n{}", hub.render(&me, m)?))?;
-            next.push(BetaContentBlockParam::text(text));
-        }
-        context.shown.extend(new.iter().map(|m| m.id));
-        next.extend(images::of_new(&hub, &new, &mut context.images).await?);
-        if saving.is_some() && context.used > model.context_limit * 5 / 4 {
-            memory::forget(&hub, me.id)?;
-            return Ok(Outcome::ContextFull);
-        }
-        if full && saving.is_none() {
-            saving = Some(idle);
-            next.push(BetaContentBlockParam::text(take_notes("Your context is nearly full.", idle)));
+        match between(&hub, &me, &model, &mut context, &mut saving, finished).await? {
+            Next::Say(blocks) => next.extend(blocks),
+            Next::End(outcome) => {
+                if matches!(outcome, Outcome::Done) {
+                    context.messages = params.messages;
+                    context.save(&hub, me.id).await?;
+                }
+                return Ok(outcome);
+            }
         }
         log.add("hub", &next)?;
         params = params.add_message(BetaMessageParam::user(next));
@@ -177,6 +162,50 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
         context.messages = params.messages.clone();
         context.save(&hub, me.id).await?;
     }
+}
+
+pub enum Next {
+    /// The run goes on. After tool calls, this can be empty.
+    Say(Vec<BetaContentBlockParam>),
+    /// If it is done, the context still has to be saved.
+    End(Outcome),
+}
+
+/// Decides how a run goes on between two steps: new messages, and taking notes before the context is deleted.
+/// `finished`: the agent has nothing left to do. `saving`: whether it was asked to take notes, and had nothing else
+/// left to do then.
+pub async fn between(hub: &Hub, me: &Agent, model: &Model, context: &mut Context, saving: &mut Option<bool>, finished: bool) -> Result<Next> {
+    let full = context.used > model.context_limit || context.images >= images::MAX_COUNT;
+    // A message that came meanwhile keeps the context, unless it is full.
+    if finished && let Some(was_idle) = *saving && (full || hub.db.undelivered(me.id)? == 0) {
+        memory::forget(hub, me.id)?;
+        return Ok(Next::End(if was_idle { Outcome::TookNotes } else { Outcome::ContextFull }));
+    }
+    let new = hub.db.deliver(me.id, true)?;
+    if !new.is_empty() && saving.is_some() {
+        // If it is full, somebody has to look at the new messages in the next run.
+        *saving = full.then_some(false);
+    }
+    let idle = finished && new.is_empty();
+    if idle && !full {
+        return Ok(Next::End(Outcome::Done));
+    }
+    let mut next = vec![];
+    for m in &new {
+        let text = secrets::hide(hub, me.id, format!("New message:\n{}", hub.render(me, m)?))?;
+        next.push(BetaContentBlockParam::text(text));
+    }
+    context.shown.extend(new.iter().map(|m| m.id));
+    next.extend(images::of_new(hub, &new, &mut context.images).await?);
+    if saving.is_some() && context.used > model.context_limit * 5 / 4 {
+        memory::forget(hub, me.id)?;
+        return Ok(Next::End(Outcome::ContextFull));
+    }
+    if full && saving.is_none() {
+        *saving = Some(idle);
+        next.push(BetaContentBlockParam::text(take_notes("Your context is nearly full.", idle)));
+    }
+    Ok(Next::Say(next))
 }
 
 /// The agent always gets this before its context is deleted.
@@ -312,21 +341,19 @@ async fn situation(hub: &Hub, me: &Agent, model: &Model) -> Result<Situation> {
     all.into_iter().map(|(name, text)| Ok((name, secrets::hide(hub, me.id, text)?))).collect()
 }
 
-/// Saves what the call cost. Returns the size of the context so far, in tokens.
-fn record(hub: &Hub, me: &Agent, run: i64, model: &Model, reply: &BetaMessage) -> Result<i64> {
-    let u = &reply.usage;
-    let read = u.cache_read_input_tokens.unwrap_or(0);
-    let write = u.cache_creation_input_tokens.unwrap_or(0);
-    let name = reply.model.to_string();
+/// Saves what the call cost: tokens of input, cache reads, cache writes and output. `name` is the model that answered.
+/// Returns the size of the context so far, in tokens.
+pub fn record(hub: &Hub, me: &Agent, run: i64, model: &Model, name: &str, tokens: [i64; 4]) -> Result<i64> {
+    let [input, read, write, output] = tokens;
     // A fallback model has its own price.
-    let p = if name == model.api_name { None } else { models::list_price(&name) }.unwrap_or(model.price);
-    let cost = (u.input_tokens as f64 * p.input
+    let p = if name == model.api_name { None } else { models::list_price(name) }.unwrap_or(model.price);
+    let cost = (input as f64 * p.input
         + read as f64 * p.cache_read
         + write as f64 * p.cache_write
-        + u.output_tokens as f64 * p.output)
+        + output as f64 * p.output)
         / 1e6;
-    hub.db.call(run, me.id, (&name, model.id), [u.input_tokens, read, write, u.output_tokens], cost)?;
-    Ok(u.input_tokens + read + write + u.output_tokens)
+    hub.db.call(run, me.id, (name, model.id), tokens, cost)?;
+    Ok(tokens.iter().sum())
 }
 
 /// Problems that hit every agent alike: network, rate limits, a bad key, no credit.

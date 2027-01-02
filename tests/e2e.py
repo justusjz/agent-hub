@@ -302,6 +302,53 @@ def main():
     http(f"{HUB}/api/providers/{provider['id']}/delete", {})
     check("a provider can be deleted", len(models()["providers"]) == 1 and details("evil")["model"] == "other-model")
 
+    # Claude Code
+    provider = {"name": "code", "url": "claude-code", "key": "", "enabled": True}
+    provider["id"] = http(HUB + "/api/providers", provider)[1]["id"]
+    opus = {**model, "id": 0, "provider_id": provider["id"], "name": "coded", "api_name": "claude-opus-5-6", "input": 4, "output": 20, "effort": "medium", "context_limit": 150000}
+    opus["id"] = http(HUB + "/api/models", opus)[1]["id"]
+    tested = http(f"{HUB}/api/models/{opus['id']}/test", {})[1]
+    check("a model in Claude Code can be tested", tested and tested["result"].startswith("It works"), str(tested))
+    human(script([["create_agent", {"name": "coder", "brief": "was in Claude Code", "model": "coded"}], ["create_agent", {"name": "badcoder", "brief": "b", "model": "coded"}],
+                  ["create_agent", {"name": "limited", "brief": "b", "model": "coded"}], ["create_agent", {"name": "priceycoder", "brief": "b", "model": "coded", "daily_budget": 0.3}]],
+                 [post("coder", script([bash("sleep 2; echo one-$((40+2))"), bash("sleep 2; cat ~/secrets/TOKEN; env; ls -a / ~; echo @BIG@ | wc -c")],
+                                       [bash("exit 3"), ["finish_messages", {"ids": [99999]}], ["view_image", {"path": "none.png"}]], [post("parent", "coder is done", [-1]), FINISH])),
+                  post("badcoder", script({"error": 400})), post("limited", script({"error": 429})), post("priceycoder", script({"tokens": 100000, "do": [bash("echo before-the-pause")]}, [FINISH])), FINISH]))
+    def coded(): return [r for r in http(API)[1]["requests"] if r.get("stream") and 'root/coder' in json.dumps(r["messages"])]
+    wait("an agent in Claude Code starts", lambda: coded())
+    human(script([post("coder", "an extra message")], [FINISH]))
+    wait("an agent runs in Claude Code", lambda: outcomes("coder") == ["done"] and told("coder is done") is None and "coder is done" in seen(), 60)
+    out = outputs("coder")
+    check("its tools work", all(t in out for t in ["one-42", "200001", "exit code 3", "not messages to you", "No such file"]), out[-2000:])
+    check("it cannot see the login", "subscription-token" not in out and not sh("grep", "-rl", "subscription-token", DATA, check=False))
+    texts = [b["text"] for m in coded()[-1]["messages"] if m["role"] == "user" for b in m["content"] if b["type"] == "text"]
+    check("new messages arrive between two steps", "an extra message" in json.dumps(coded()[1]["messages"]) and any("an extra message" in t for t in texts[1:]))
+    check("usage is counted", models()["usage"][str(opus["id"])]["calls"] >= 4 and details("coder")["runs"][0]["cost"] > 0)
+    human(script([post("coder", script([FINISH]))], [FINISH]))
+    wait("it carries on in the same conversation", lambda: outcomes("coder") == ["done"] * 2)
+    check("with everything before", "one-42" in json.dumps(coded()[-1]["messages"]) and "You are woken again" in json.dumps(coded()[-1]["messages"]))
+    human(script([["configure_agent", {"name": "coder", "model": "other-model"}], post("coder", script([bash("echo over-the-api")], [FINISH]))], [FINISH]))
+    wait("it changes to the API", lambda: outcomes("coder") == ["done"] * 3)
+    def api(): return [r for r in http(API)[1]["requests"] if not r.get("stream") and 'You are \\"root/coder\\"' in json.dumps(r["messages"][0])][-1]["messages"]
+    check("and keeps the conversation", "one-42" in json.dumps(api()) and "mcp__" not in json.dumps(api()) and "You are woken again" in json.dumps(api()))
+    human(script([["configure_agent", {"name": "coder", "model": "coded"}], post("coder", script([FINISH]))], [FINISH]))
+    wait("and back", lambda: outcomes("coder") == ["done"] * 4)
+    back = json.dumps(coded()[-1]["messages"])
+    check("with what happened on the API", all(t in back for t in ["You carry on with a conversation", "one-42", "over-the-api"]))
+    human(script([post("coder", script({"tokens": 160000, "do": [bash("true")]}, [bash("echo noted >MEMORY.md"), FINISH]))], [FINISH]))
+    wait("a full context ends with notes", lambda: outcomes("coder")[1].startswith("context full") and outcomes("coder")[0] == "done", 60)
+    check("the next one is fresh", "one-42" not in json.dumps(coded()[-1]["messages"]) and "noted" in json.dumps(coded()[-1]["messages"][0]))
+    wait("bad requests stop the agent", lambda: agents()["badcoder"]["state"] == "stopped" and "API Error: 400" in outcomes("badcoder")[0], 60)
+    wait("limits do not", lambda: told("The model provider code does not work") and agents()["limited"]["state"] == "active", 60)
+    wait("the budget is a limit, too", lambda: outcomes("priceycoder") == ["daily budget used up"])
+    human(script([["configure_agent", {"name": "priceycoder", "daily_budget": 5}], post("priceycoder", "go on")], [FINISH]))
+    wait("it can go on with more", lambda: outcomes("priceycoder")[0] == "done")
+    last = [json.dumps(r["messages"]) for r in http(API)[1]["requests"] if r.get("stream") and "root/priceycoder" in json.dumps(r["messages"])][-1]
+    check("and knows what it did", "before-the-pause" in last and "did not end normally" in last)
+    check("no process of Claude Code is left", "claude" not in sh("docker", "exec", sh(*COMPOSE, "ps", "-q", "hub"), "sh", "-c", "cat /proc/[0-9]*/comm"))
+    human(script([["destroy_agent", {"name": n}] for n in ["badcoder", "limited", "priceycoder"]], [FINISH]))
+    wait("they are gone", lambda: "limited" not in agents())
+
     # RAM
     check("agents leave the CPU to the hub", sh("docker", "inspect", "-f", "{{.HostConfig.CpuShares}}", box("root")).strip() == "64")
     def ram(name): return int(sh("docker", "inspect", "-f", "{{.HostConfig.Memory}}", box(name))) / 2**30
@@ -573,6 +620,8 @@ def main():
     history = sh("docker", "exec", box("worker"), "git", "--git-dir", "/home/agent/.history", "log", "--name-only", "--format=%s")
     check("notes are committed, other files are not", "MEMORY.md" in history and "notes/a" in history and "secret" not in history, history)
     worker = box("worker")
+    human(script([post("coder", script([bash("echo before-the-restart"), ["wait", {"timeout": 60}]], [FINISH]))], [FINISH]))
+    wait("Claude Code waits", lambda: "before-the-restart" in json.dumps(coded()[-1]["messages"]) or "before-the-restart" in outputs("coder"))
     human(script([bash("sleep 25; echo outlived the hub")], [["wait", {"timeout": 8}]], [post("parent", "survived the restart"), FINISH]))
     wait("root is busy again", lambda: agents()["root"]["running"])
     time.sleep(1)
@@ -580,6 +629,8 @@ def main():
     sh(*COMPOSE, "restart", "-t", "2", "hub")
     wait("calls end when the hub restarts", lambda: all(s["closed"] for s in live()) and any("because the hub restarted" in m["body"] for m in details("worker")["messages"]))
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
+    wait("also in Claude Code", lambda: outcomes("coder")[:2] == ["done", "interrupted: the hub restarted"])
+    check("with what it had seen", "before-the-restart" in json.dumps(coded()[-1]["messages"]) and "did not end normally" in json.dumps(coded()[-1]["messages"]))
     wait("background tasks survive it", lambda: any(b.endswith("outlived the hub") for b in results_of()))
     check("it carries on where it was", any("Your last run did not end normally: interrupted" in json.dumps(r["messages"]) and "sleep 25; echo outlived" in json.dumps(r["messages"][:-1]) for r in http(API)[1]["requests"]))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))

@@ -24,18 +24,24 @@ impl Log {
     /// Adds content blocks as the API knows them.
     pub fn add(&self, who: &str, blocks: &impl serde::Serialize) -> Result<()> {
         let time = chrono::DateTime::from_timestamp(now(), 0).unwrap_or_default().format("%H:%M:%S");
-        let mut text = String::new();
-        for block in serde_json::to_value(blocks)?.as_array().into_iter().flatten() {
-            let (title, body) = readable(who, block);
-            if !body.is_empty() {
-                // The body must not be able to fake a title.
-                let body = format!("\n{body}");
-                text += &format!("=== {time} {title} ==={}\n\n", body.trim_end().replace("\n===", "\n ==="));
-            }
-        }
+        let text = text(&format!("{time} "), who, &serde_json::to_value(blocks)?);
         fs::OpenOptions::new().create(true).append(true).open(&self.0)?.write_all(text.as_bytes())?;
         Ok(())
     }
+}
+
+/// Content blocks as text, each with a title.
+pub fn text(time: &str, who: &str, blocks: &Value) -> String {
+    let mut text = String::new();
+    for block in blocks.as_array().into_iter().flatten() {
+        let (title, body) = readable(who, block);
+        if !body.is_empty() {
+            // The body must not be able to fake a title.
+            let body = format!("\n{body}");
+            text += &format!("=== {time}{title} ==={}\n\n", body.trim_end().replace("\n===", "\n ==="));
+        }
+    }
+    text
 }
 
 fn readable(who: &str, block: &Value) -> (String, String) {

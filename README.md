@@ -74,6 +74,26 @@ effort to "don't send". The share of cached input shows whether prompt caching w
 are several times as expensive. API keys are stored in `hub.db`. Claude Opus 5.6 requires 30-day data
 retention in your Anthropic organization.
 
+### With a Claude subscription
+
+Models can also run in [Claude Code](https://code.claude.com/docs/en/overview), which uses the limits of your Claude
+subscription instead of an API key:
+
+1. On your computer, run `claude setup-token`. Put the token into `.env` as `CLAUDE_CODE_OAUTH_TOKEN`, and run `docker compose up -d`.
+2. On the page *Models*, add a provider of the kind *Claude Code with your subscription*, and a model to it. Press *Test*.
+3. Give the model to one agent on its page, or make it the default.
+
+Claude Code only replaces the model loop. It runs in the hub's container without any of its own tools, and uses those of the hub, so memory,
+messages, budgets, secrets and logs work as always. Agents never get near the token, and it is not in `hub.db` or the backup. An agent can change between Claude Code
+and an API at any time and keeps its conversation.
+
+- The limits are shared with everything else you do with the subscription. When they are used up, agents that use it retry every 5 minutes
+  until they reset, and you are told once. If usage beyond the limits is turned on for your plan, it is billed.
+- Budgets still count list prices. You don't pay them, but they stop an agent that runs wild.
+- Each agent that is working needs a few hundred MB of RAM more, in the hub's container.
+- The token is for the person who made it. Don't use it in a hub that other people use, and read
+  [Anthropic's rules](https://code.claude.com/docs/en/legal-and-compliance) first.
+
 ## Files
 
 *Attach* next to the message box sends images, other files and whole folders, as does dropping them on the page.
@@ -145,6 +165,7 @@ $DATA_DIR/hub.db                            agents, messages, costs, API keys of
 $DATA_DIR/agents/root/home                  root's home directory
 $DATA_DIR/agents/root/logs                  one text file for each run and each call
 $DATA_DIR/agents/root/context.json          what it remembers of the conversation at the moment
+$DATA_DIR/agents/root/claude              the same, if it runs in Claude Code
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
 $DATA_DIR/uploads                           what you sent and got in messages, never deleted
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
@@ -179,6 +200,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 |---|---|
 | `src/main.rs` | When agents run, what happens after a run, outgoing messages |
 | `src/agent.rs` | One run: what the agent sees, and the model loop |
+| `src/claude.rs` | The same in Claude Code, with a subscription |
 | `src/memory.rs` | The context that carries on between runs |
 | `src/tools.rs` | The tools |
 | `src/docker.rs` | Containers |

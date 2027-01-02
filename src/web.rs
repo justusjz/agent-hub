@@ -367,6 +367,7 @@ async fn model_list(State(hub): S) -> Reply {
     Ok(Json(json!({
         "providers": hub.db.providers()?, // without their keys
         "models": hub.db.models()?,
+        "claude_code": hub.cfg.claude_token.is_some(),
         "usage": usage.collect::<serde_json::Map<_, _>>(),
         "voice": hub.db.voice()?, // without its key
         "voices": voice::VOICES,
@@ -379,7 +380,7 @@ async fn save_provider(State(hub): S, Json(mut p): Json<Provider>) -> Reply {
     p.key = p.key.trim().into();
     p.url = p.url.trim().trim_end_matches('/').trim_end_matches("/messages").trim_end_matches("/v1").into();
     p.check().map_err(bad)?;
-    if p.id == 0 && p.key.is_empty() {
+    if p.id == 0 && p.key.is_empty() && !p.is_claude_code() {
         return Err(Error(StatusCode::BAD_REQUEST, "the API key is missing".into()));
     }
     let id = hub.db.save_provider(&p).map_err(bad)?;

@@ -22,7 +22,7 @@ def check(r):
         got = {c["tool_use_id"] for c in b["content"] if c["type"] == "tool_result"} if isinstance(b["content"], list) else set()
         if want != got:
             problems.append(f"tool results do not match: {want} {got}")
-    if len(m) > 1 and not any(p["messages"] == m[: len(p["messages"])] for p in requests if len(p["messages"]) < len(m)):
+    if len(m) > 1 and "was in Claude Code" not in json.dumps(m) and not any(p["messages"] == m[: len(p["messages"])] for p in requests if len(p["messages"]) < len(m)):
         problems.append("the history was changed")
 
 
@@ -141,11 +141,19 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers["authorization"] != "Bearer voice-key":
                 return self.reply(401, {"error": {"message": "Incorrect API key"}})
             return self.reply(201, {"session": {"id": Live(r).id}, "transport": {"type": "webrtc", "sdp": "v=0\r\nanswer\r\n" + ("m=video 9 x\r\n" if "m=video" in r["transport"]["sdp"] else "")}})
+        if "count_tokens" in self.path:
+            return self.reply(200, {"input_tokens": 1000})
+        code = r.get("stream") # Claude Code, the hub never does this
         with lock:
-            check(r)
+            if not code:
+                check(r)
             used = (self.headers["authorization"], self.headers["x-api-key"], r["model"])
             key = "second-key" if used[2] == "cheap-model" else "test"
-            if used[:2] != (f"Bearer {key}", key) or used[2] not in ("other-model", "claude-opus-5-6", "cheap-model") or "fallbacks" in r:
+            if code:
+                names = {t["name"] for t in r["tools"]}
+                if used != ("Bearer subscription-token", None, "claude-opus-5-6") or not all(n.startswith("mcp__hub__") for n in names) or len(names) != 15:
+                    problems.append(f"wrong request of Claude Code: {used} {names}")
+            elif used[:2] != (f"Bearer {key}", key) or used[2] not in ("other-model", "claude-opus-5-6", "cheap-model") or "fallbacks" in r:
                 problems.append(f"wrong credentials, model or options: {used}")
             requests.append(r)
             n = len(requests)
@@ -170,16 +178,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(turn["error"], {"type": "error", "error": {"type": "invalid_request_error", "message": "scripted error"}})
             stop, tokens, turn = turn.get("stop", stop), turn.get("tokens", tokens), turn.get("do", [])
         content = [{"type": "thinking", "thinking": "a thought", "signature": f"sig{n}"}]
-        content += [{"type": "tool_use", "id": f"toolu_{n}_{i}", "name": t, "input": x} for i, (t, x) in enumerate(turn)]
+        content += [{"type": "tool_use", "id": f"toolu_{n}_{i}", "name": "mcp__hub__" + t if code else t, "input": x} for i, (t, x) in enumerate(turn)]
         if turn:
             stop = "tool_use"
         else:
             content.append({"type": "text", "text": "ok"})
-        self.reply(200, {
+        message = {
             "id": f"msg_{n}", "type": "message", "role": "assistant", "model": r["model"], "content": content,
             "stop_reason": stop, "stop_sequence": None,
             "usage": {"input_tokens": tokens, "output_tokens": 100, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
-        })
+        }
+        return self.stream(message) if code else self.reply(200, message)
+
+    def stream(self, m):
+        events = [{"type": "message_start", "message": {**m, "content": [], "stop_reason": None, "usage": {**m["usage"], "output_tokens": 1}}}]
+        for i, b in enumerate(m["content"]):
+            if b["type"] == "tool_use":
+                start, deltas = {**b, "input": {}}, [{"type": "input_json_delta", "partial_json": json.dumps(b["input"])}]
+            elif b["type"] == "thinking":
+                start, deltas = {**b, "thinking": "", "signature": ""}, [{"type": "thinking_delta", "thinking": b["thinking"]}, {"type": "signature_delta", "signature": b["signature"]}]
+            else:
+                start, deltas = {**b, "text": ""}, [{"type": "text_delta", "text": b["text"]}]
+            events += [{"type": "content_block_start", "index": i, "content_block": start}]
+            events += [{"type": "content_block_delta", "index": i, "delta": d} for d in deltas] + [{"type": "content_block_stop", "index": i}]
+        events += [{"type": "message_delta", "delta": {"stop_reason": m["stop_reason"], "stop_sequence": None}, "usage": {"output_tokens": m["usage"]["output_tokens"]}}, {"type": "message_stop"}]
+        data = "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
 
 ThreadingHTTPServer(("0.0.0.0", 80), Handler).serve_forever()
