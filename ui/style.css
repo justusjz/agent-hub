@@ -143,9 +143,18 @@ a.file b { color: var(--accent); }
 .text { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
 .rich { white-space: normal; display: grid; grid-template-columns: minmax(0, 1fr); gap: .55rem; }
 .rich h3 { font-size: 1rem; margin: .3rem 0 0; }
+.rich hr { width: 100%; margin: .4rem 0; border: 0; border-top: 1px solid var(--line); }
+.rich blockquote { margin: 0; padding-left: .8rem; border-left: 3px solid var(--line); color: var(--dim); }
+.document .rich { gap: .8rem; }
+.document h3 { margin-top: .7rem; line-height: 1.3; }
+.document .level1 { font-size: 1.5rem; }
+.document .level2 { font-size: 1.25rem; }
+.document .level3 { font-size: 1.1rem; }
+.document pre { max-height: none; }
 .rich ul, .rich ol { margin: 0; padding-left: 1.4rem; }
 .rich li + li { margin-top: .2rem; }
 .rich .nested { margin-left: 1.2rem; }
+.rich .bullet { list-style: disc; }
 code { font: .88em ui-monospace, monospace; background: var(--sunken); border-radius: 5px; padding: .1em .35em; overflow-wrap: anywhere; }
 pre { margin: 0; font: .82rem/1.5 ui-monospace, monospace; background: var(--sunken); border-radius: 9px; padding: .7rem .85rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 28rem; overflow: auto; }
 

@@ -78,7 +78,8 @@ retention in your Anthropic organization.
 
 *Attach* next to the message box sends images, other files and whole folders, as does dropping them on the page.
 Agents find them in `~/received`, folders unpacked. They can send files and folders as well, to you and to each
-other. You get folders as a zip file. Each file or folder can have up to 500 MB, and a message up to 10 of them.
+other. You get folders as a zip file. Markdown files (up to 500 KB) open in the hub, where you can
+also download them. Each file or folder can have up to 500 MB, and a message up to 10 of them.
 Browsers do not tell which files are executable, so agents may have to `chmod +x` programs from your folders.
 
 ## Voice

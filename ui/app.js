@@ -1,5 +1,5 @@
 'use strict'
-// Views: #  #m<message>  #c<call>  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #models. All text goes through textContent.
+// Views: #  #m<message>  #c<call>  #agents  #a<agent>  #r<run>  #f<agent>/<file>  #d<message>/<file id>  #models. All text goes through textContent.
 
 const $ = id => document.getElementById(id)
 const main = $('main')
@@ -72,9 +72,10 @@ function login(failed) {
 // --- formatted text ---
 
 /// The Markdown that models like to write, as elements. Never HTML, because agents are not trusted.
-function markdown(text) {
+/// A line break in a message is meant as one. In a document, it is often only where an editor wrapped the line.
+function markdown(text, { wrapped = false, depth = 0 } = {}) {
   const out = []
-  const lines = text.split('\n')
+  const lines = text.split(/\r?\n/)
   const cells = l => l.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim())
   for (let i = 0; i < lines.length;) {
     const l = lines[i]
@@ -84,9 +85,16 @@ function markdown(text) {
       for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i])
       i++
       out.push(el('pre', {}, code.join('\n')))
-    } else if ((m = l.match(/^#{1,6} (.*)/))) {
-      out.push(el('h3', {}, ...inline(m[1])))
+    } else if ((m = l.match(/^(#{1,6}) (.*)/))) {
+      out.push(el('h3', { className: 'level' + m[1].length }, ...inline(m[2])))
       i++
+    } else if (/^ {0,3}([-*_])( *\1){2,} *$/.test(l)) {
+      out.push(el('hr'))
+      i++
+    } else if (depth < 5 && /^ {0,3}>/.test(l)) {
+      const quote = []
+      for (; i < lines.length && /^ {0,3}>/.test(lines[i]); i++) quote.push(lines[i].replace(/^ {0,3}> ?/, ''))
+      out.push(el('blockquote', {}, markdown(quote.join('\n'), { wrapped, depth: depth + 1 })))
     } else if (l.includes('|') && /^[\s|:-]*-[\s|:-]*$/.test(lines[i + 1] || '') && lines[i + 1].includes('|')) {
       const rows = [el('tr', {}, ...cells(l).map(c => el('th', {}, ...inline(c))))]
       for (i += 2; i < lines.length && lines[i].includes('|'); i++) rows.push(el('tr', {}, ...cells(lines[i]).map(c => el('td', {}, ...inline(c)))))
@@ -97,13 +105,19 @@ function markdown(text) {
       for (; i < lines.length && (m = lines[i].match(/^(\s*)(?:([-*•])|\d+[.)]) (.*)/)) && (m[1] || !m[2] === ordered); i++) {
         const item = el('li', {}, ...inline(m[3]))
         if (m[1].length > 1) item.className = 'nested'
+        if (ordered && m[2]) item.classList.add('bullet')
+        else if (ordered) item.value = parseInt(lines[i])
+        // The rest of an item that goes over several lines
+        for (; /^\s+\S/.test(lines[i + 1] || '') && !/^\s*(```|([-*•]|\d+[.)]) )/.test(lines[i + 1]); i++) item.append(' ', ...inline(lines[i + 1].trim()))
         list.append(item)
       }
       out.push(list)
     } else if (!l.trim()) i++
     else {
       const p = el('p', {}, ...inline(l))
-      for (i++; i < lines.length && lines[i].trim() && !/^\s*(```|[-*•] |\d+[.)] |#{1,6} |\|)/.test(lines[i]); i++) p.append(el('br'), ...inline(lines[i]))
+      for (i++; i < lines.length && lines[i].trim() && !/^\s*(```|[-*•] |\d+[.)] |#{1,6} |\|| {0,3}>| {0,3}([-*_])( *\2){2,} *$)/.test(lines[i]); i++) {
+        p.append(wrapped && !/( {2}|\\)$/.test(lines[i - 1]) ? ' ' : el('br'), ...inline(lines[i]))
+      }
       out.push(p)
     }
   }
@@ -145,6 +159,11 @@ function replyBelow(m, text = '') {
   $('body').focus()
 }
 
+/// Whether the hub can show a file itself. Everything else is only for downloading.
+const isDocument = f => !f.folder && /\.(md|markdown)$/i.test(f.name) && f.size <= 500_000
+// What you sent is a tar file, and what you get is a zip file.
+const download = (f, mine) => ({ download: '', href: `/api/files/${f.id}/${encodeURIComponent(f.name + (f.folder ? mine ? '.tar' : '.zip' : ''))}` })
+
 /// The text, images and files of a message.
 function content(m) {
   const mine = m.via === 'human'
@@ -156,8 +175,8 @@ function content(m) {
     })),
     m.files.length > 0 && div('chips', ...m.files.map(f => {
       const parts = [el('b', {}, f.name + (f.folder ? '/' : '')), el('span', {}, size(f.size))]
-      // What you sent is a tar file, and what you get is a zip file.
-      return f.kept ? el('a', { className: 'chip file', download: '', href: `/api/files/${f.id}/${encodeURIComponent(f.name + (f.folder ? mine ? '.tar' : '.zip' : ''))}` }, ...parts) : el('span', { className: 'chip file' }, ...parts)
+      return !f.kept ? el('span', { className: 'chip file' }, ...parts)
+        : el('a', { className: 'chip file', ...isDocument(f) ? { href: `#d${m.id}/${f.id}` } : download(f, mine) }, ...parts)
     })),
   ]
 }
@@ -786,6 +805,28 @@ async function showFile(id, file, agents) {
   ]
 }
 
+let opened = {} // the last document, which never changes: { id, text }
+
+/// A Markdown file from a message.
+async function showDocument(id, file) {
+  const m = await api('/messages/' + id)
+  const f = m.files.find(f => f.id === file)
+  if (!f?.kept || !isDocument(f)) throw new Error('There is no such document')
+  const from = download(f)
+  if (opened.id !== f.id) {
+    const r = await fetch(from.href)
+    if (!r.ok) throw new Error(r.status === 404 ? 'The file is gone' : `The hub answered ${r.status}`)
+    opened = { id: f.id, text: await r.text() }
+  }
+  return [
+    div('head', el('h1', {}, f.name), link('#m' + id, 'Show message'),
+      button('Ask root about it', () => replyBelow(m), 'quiet'),
+      button(plain ? 'Show formatted' : 'Show plain text', () => { plain = !plain; refresh(true) }, 'quiet'),
+      el('a', from, 'Download')),
+    plain ? el('pre', { className: 'whole' }, opened.text) : el('section', { className: 'card document' }, markdown(opened.text, { wrapped: true })),
+  ]
+}
+
 async function showRun(id, agents) {
   const { log, agent, path } = await api('/runs/' + id)
   const out = [div('head', el('h1', {}, ...crumbs(path, 0, agents), el('span', { className: 'dim' }, ' / '), `run ${id}`), link('#a' + agent, 'Show agent'))]
@@ -846,14 +887,14 @@ async function show(force) {
   open.reverse()
   // Notifications lead to a message, which is a card on the home page as long as it waits for the human.
   const isCard = kind === 'm' && open.some(m => m.id === +id && m.via !== 'human')
-  const isHome = isCard || !['m', 'c', 'a', 'f', 'r', 'agents', 'models'].includes(kind)
+  const isHome = isCard || !['m', 'c', 'a', 'f', 'd', 'r', 'agents', 'models'].includes(kind)
   const view = isHome ? showHome(open, agents) : kind === 'models' ? await showModels() : kind === 'agents' ? await showAgents(agents) : kind === 'a' ? await showAgent(+id, agents)
-    : kind === 'm' ? await showMessage(await api('/messages/' + id), agents) : kind === 'c' ? await showTranscript(id) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : await showRun(+id, agents)
+    : kind === 'm' ? await showMessage(await api('/messages/' + id), agents) : kind === 'c' ? await showTranscript(id) : kind === 'f' ? await showFile(+id, decodeURIComponent(file), agents) : kind === 'd' ? await showDocument(id, file) : await showRun(+id, agents)
   if (mine !== turn) return // the user has moved on
   if (offline) { offline = false; toast('Connected again') }
   const [atEnd, restore] = [isAtEnd(), keepPlace()]
-  $('composer').hidden = !isHome && kind !== 'm'
-  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isHome || kind === 'm' ? '' : kind === 'models' ? '#models' : '#agents')))
+  $('composer').hidden = !isHome && kind !== 'm' && kind !== 'd'
+  document.querySelectorAll('nav a').forEach(a => a.classList.toggle('here', a.hash === (isHome || kind === 'm' || kind === 'd' ? '' : kind === 'models' ? '#models' : '#agents')))
   const waiting = open.filter(m => m.question).length
   $('count').hidden = !waiting
   $('count').textContent = waiting

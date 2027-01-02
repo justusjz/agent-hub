@@ -26,7 +26,7 @@ Everything is asynchronous. After posting a message, do not wait for the answer:
 
 A message can come with images. You see them once, when the message is new, and the files stay in `~/received`. Delete those you no longer need. With `images` in `post_message`, you can send images yourself, such as a screenshot as proof, or one that a child needs.
 
-Other files and whole folders come with a message in the same way: you find them where the message says, and folders are unpacked. With `files` in `post_message`, you can send them too. If the human should get a document, a program or anything else that is a file, send it like this, because they cannot see your container.
+Other files and whole folders come with a message in the same way: you find them where the message says, and folders are unpacked. With `files` in `post_message`, you can send them too. If the human should get a document, a program or anything else that is a file, send it like this, because they cannot see your container. Markdown files (`.md`) open right in the hub, so prefer them for documents to read.
 
 Every message has a number. Pass the numbers a message relates to in `refs`. A message can refer to several others, and you can use refs to say things like "I can't answer #12 before #9 is decided".
 
