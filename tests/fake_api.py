@@ -140,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/live/sessions":
             if self.headers["authorization"] != "Bearer voice-key":
                 return self.reply(401, {"error": {"message": "Incorrect API key"}})
-            return self.reply(201, {"session": {"id": Live(r).id}, "transport": {"type": "webrtc", "sdp": "v=0\r\nanswer\r\n"}})
+            return self.reply(201, {"session": {"id": Live(r).id}, "transport": {"type": "webrtc", "sdp": "v=0\r\nanswer\r\n" + ("m=video 9 x\r\n" if "m=video" in r["transport"]["sdp"] else "")}})
         with lock:
             check(r)
             used = (self.headers["authorization"], self.headers["x-api-key"], r["model"])

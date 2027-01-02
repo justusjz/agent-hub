@@ -381,7 +381,7 @@ def main():
     human(script([["create_voice_line", {"name": "early", "callers": "x", "instructions": "x"}]], [FINISH]))
     wait("no voice lines without a key", lambda: "voice is not set up" in outputs("root"))
     check("and no calls", call_root()[0] == 400)
-    voice = {"url": "http://fakeapi/v1/", "key": "wrong-key", "model": "gpt-live-1.2", "voice": "nuri", "price": 0.5}
+    voice = {"url": "http://fakeapi/v1/", "key": "wrong-key", "model": "gpt-live-1.2", "voice": "nuri", "price": 0.5, "video_price": 6}
     check("the key is needed", http(HUB + "/api/voice", {**voice, "key": ""})[0] == 400)
     http(HUB + "/api/voice", voice)
     check("a wrong key", call_root()[0] == 400 and not details("root")["voice_calls"])
@@ -472,6 +472,30 @@ def main():
     for c in details("worker")["voice_calls"][1:5]:
         http(f"{HUB}/api/calls/{c['id']}/end", {})
     wait("the human can end calls", lambda: sum(not s["closed"] for s in live()) == 1)
+
+    # Video
+    video = lambda path, method: http(path + "/video", method=method)[0]
+    instructed = lambda s: spoken(s, "instructions")
+    plain = call_root("say:1000:No video.")[1]["id"]
+    check("without video in the offer, none can be shared", http(f"{HUB}/api/calls/{plain}/video", {"on": True})[0] == 400)
+    http(f"{HUB}/api/calls/{plain}/end", {})
+    shared = http(HUB + "/api/calls", {"sdp": "v=0\r\nm=video 9 x\r\na=until::go on\r\na=say:5000:What is this?\r\na=ask:6000\r\n"})[1]["id"]
+    at = len(live()) - 1
+    for on in (True, True):
+        check("the human shares the screen", http(f"{HUB}/api/calls/{shared}/video", {"on": on})[0] == 200)
+    wait("the voice knows, once", lambda: len(instructed(live()[at])) == 1 and "shared now" in instructed(live()[at])[0])
+    time.sleep(2)
+    http(f"{HUB}/api/calls/{shared}/video", {"on": False})
+    wait("also when it ends", lambda: "no live view" in instructed(live()[at])[-1])
+    human(script([post(f"call:{shared}", "go on")], [FINISH]))
+    wait("root knows that there was something to see", lambda: any("Note: The human started to share video.\n" in m["body"] and "Human: What is this?" in m["body"] for m in details("root")["messages"]))
+    wait("only the time with video costs more", lambda: 2 <= root_call()["video_seconds"] <= 10 and abs(root_call()["cost"] - 0.5 - root_call()["video_seconds"] / 10) < 1e-6)
+    http(f"{HUB}/api/calls/{shared}/end", {})
+    place = http(url, "v=0\r\nm=video 9 x\r\na=say:1000:Look.\r\na=ask:2000\r\n", raw=True)[2]["location"]
+    check("video on a line, but not on others", video(HUB + place, "PUT") == 200 and video(f"{HUB}/voice/nope/{place.split('/')[-1]}", "PUT") == 404)
+    wait("the voice knows it there too", lambda: len(instructed(live()[-1])) == 1)
+    check("and when it ends", video(HUB + place, "DELETE") == 200 and wait("it does", lambda: len(instructed(live()[-1])) == 2))
+    http(HUB + place, method="DELETE")
 
     # Checked later, because the first update takes a minute
     human(script([post("worker", script([["create_voice_line", {"name": "notes", "callers": "x", "instructions": "x", "update_minutes": 1}]], [FINISH]))], [FINISH]))

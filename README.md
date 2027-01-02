@@ -94,13 +94,18 @@ and root marks what you deal with in a call as done. At the start of a call with
 the unanswered written messages, the end of the last call and the list of agents. It gets nothing of that on
 other voice lines, only what the agent wrote for it.
 
+During a call, *Share screen* shows the voice a screen, window or tab that you choose, until you press *Stop sharing*
+or hang up. Only the voice sees it, and tells root in words what matters. It can misread small text, so send root a
+screenshot if the details are important. The pictures go to OpenAI as they are: the hub cannot remove secrets from
+them. Browsers on phones cannot share the screen.
+
 With `create_voice_line`, any agent can make itself reachable for a web page, a phone number or a meeting,
-for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The agent
-notes who gets it and how far to trust them, chooses a voice, and can get what was said every few minutes, for
+for which it writes the program. The URL takes an SDP offer with `POST`, like WHIP, and needs no login. The offer
+can include video, such as the screen shared in a meeting. The agent notes who gets it and how far to trust them, chooses a voice, and can get what was said every few minutes, for
 example to take notes. During a call, the transcript is in its `~/logs`.
 
-A call costs $0.05 per minute, also during silence, and counts towards the agent's budget. It ends after 10 minutes
-without a word, or when the budget is used up. There can be 5 calls at the same time.
+A call costs $0.05 per minute, also during silence, and $0.07 while video is shared. This counts towards the
+agent's budget. It ends after 10 minutes without a word, or when the budget is used up. There can be 5 calls at the same time.
 
 ## Secrets
 

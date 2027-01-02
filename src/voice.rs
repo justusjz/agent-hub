@@ -52,6 +52,13 @@ pub struct Settings {
     pub voice: String,
     /// USD per minute.
     pub price: f64,
+    /// USD per minute in which the caller shares video, on top of the price.
+    #[serde(default = "video_price")]
+    pub video_price: f64,
+}
+
+fn video_price() -> f64 {
+    0.02
 }
 
 /// A URL with which others can call an agent.
@@ -91,6 +98,8 @@ pub struct Call {
     human: bool,
     /// Nobody hears any more what is said now.
     closing: bool,
+    /// The voice service takes video in this call.
+    video: bool,
     orders: UnboundedSender<Order>,
 }
 
@@ -99,6 +108,8 @@ enum Order {
     Say { text: String, refs: Vec<i64>, silent: bool },
     /// There is a new written message for the human. It is not part of the call, so the transcript does not have it.
     Announce(String),
+    /// The caller starts or stops to share a screen or camera.
+    Video(bool),
     HangUp,
 }
 
@@ -108,8 +119,12 @@ impl Settings {
     pub fn check(&self) -> Result<()> {
         ensure!(self.url.is_empty() || self.url.starts_with("http"), "the URL must start with https:// or http://");
         ensure!(!self.model.is_empty() && !self.voice.is_empty(), "the model and the voice need a name");
-        ensure!(self.price >= 0.0, "the price cannot be negative");
+        ensure!(self.price >= 0.0 && self.video_price >= 0.0, "the price cannot be negative");
         Ok(())
+    }
+
+    fn cost(&self, seconds: i64, video_seconds: i64) -> f64 {
+        (seconds as f64 * self.price + video_seconds as f64 * self.video_price) / 60.0
     }
 
     fn sessions(&self) -> String {
@@ -159,7 +174,7 @@ pub async fn start(hub: &Arc<Hub>, line: Option<Line>, offer: &str) -> Result<(i
         let mut calls = hub.calls.lock().unwrap();
         let free = calls.len() < MAX_CALLS;
         if free {
-            calls.insert(id, Call { agent_id: agent.id, human: line.is_none(), closing: false, orders: sender });
+            calls.insert(id, Call { agent_id: agent.id, human: line.is_none(), closing: false, video: false, orders: sender });
         }
         free
     };
@@ -180,6 +195,12 @@ pub async fn start(hub: &Arc<Hub>, line: Option<Line>, offer: &str) -> Result<(i
     };
     hub.db.set_voice_session(id, &session)?;
     let started = Instant::now();
+    let video = takes_video(&answer);
+    if let Some(c) = hub.calls.lock().unwrap().get_mut(&id) {
+        c.video = video;
+    }
+    // The web UI says when it shares something. Other programs may not, so the budget expects the worst.
+    let video_since = (video && line.is_some()).then_some(started);
     let conversation = Conversation {
         hub: hub.clone(),
         settings,
@@ -194,6 +215,9 @@ pub async fn start(hub: &Arc<Hub>, line: Option<Line>, offer: &str) -> Result<(i
         waiting: vec![],
         seen: HashSet::new(),
         seconds: 0,
+        video: Duration::ZERO,
+        video_since,
+        shares: false,
         last_sound: started,
         last_update: started,
         closing: None,
@@ -216,6 +240,11 @@ async fn connect(hub: &Hub, settings: &Settings, session: Value, offer: &str) ->
     // Before the caller gets the answer, so that the hub misses nothing.
     let socket = settings.attach_patiently(id).await?;
     Ok((id.into(), answer.into(), socket))
+}
+
+/// Whether an SDP answer accepts video. Port 0 is a refusal.
+fn takes_video(answer: &str) -> bool {
+    answer.lines().filter_map(|l| l.strip_prefix("m=video ")).any(|l| !l.starts_with("0 "))
 }
 
 /// What the voice knows from the beginning.
@@ -356,6 +385,11 @@ struct Conversation {
     seen: HashSet<String>,
     /// As billed.
     seconds: i64,
+    /// How long video was shared, without the time since `video_since`. The provider only reports the total.
+    video: Duration,
+    video_since: Option<Instant>,
+    /// What the caller said last about sharing video.
+    shares: bool,
     last_sound: Instant,
     last_update: Instant,
     /// When to give up waiting for the end of the session.
@@ -408,6 +442,7 @@ impl Conversation {
                 Some(order) = orders.recv() => match order {
                     Order::HangUp => self.hang_up(socket).await?,
                     Order::Announce(text) => self.say(socket, &text, None, false).await?,
+                    Order::Video(on) => self.share(socket, on).await?,
                     Order::Say { text, refs, silent } => {
                         self.transcript.note(self.started.elapsed().as_millis() as i64, &text, silent);
                         let delegation = refs.iter().rev().find_map(|r| self.delegations.get(r)).cloned();
@@ -467,7 +502,30 @@ impl Conversation {
         // Always the total so far.
         let seconds = e["usage"]["seconds"].as_f64().unwrap_or(0.0).ceil() as i64;
         self.seconds = self.seconds.max(seconds);
-        self.hub.db.set_voice_cost(self.id, self.seconds, self.seconds as f64 / 60.0 * self.settings.price)
+        let video = self.video + self.video_since.map_or(Duration::ZERO, |t| t.elapsed());
+        let video = (video.as_secs_f64().ceil() as i64).min(self.seconds);
+        self.hub.db.set_voice_cost(self.id, self.seconds, video, self.settings.cost(self.seconds, video))
+    }
+
+    /// Old pictures stay in the voice's memory, so it has to know whether they still show what is there now.
+    async fn share(&mut self, socket: &mut Socket, on: bool) -> Result<()> {
+        if on {
+            self.video_since.get_or_insert_with(Instant::now);
+        } else if let Some(since) = self.video_since.take() {
+            self.video += since.elapsed();
+        }
+        if on == self.shares {
+            return Ok(());
+        }
+        self.shares = on;
+        let (note, instruction) = if on {
+            ("started to share video", "Video is being shared now. Use new pictures to describe the current view. Don't announce this change.")
+        } else {
+            ("stopped sharing video", "No video is being shared any more. Treat earlier pictures as history. If asked what is visible now, say that \
+                                       you have no live view. Don't announce this change.")
+        };
+        self.transcript.remark(self.started.elapsed().as_millis() as i64, &format!("The {} {note}.", self.caller().to_lowercase()));
+        self.command(socket, "session.instructions.append", json!({"delegation_id": null, "content": instruction})).await
     }
 
     /// Gives the agent what was said, if the voice asked for it or an update is due.
@@ -578,7 +636,7 @@ impl Conversation {
         hub.db.end_voice_call(self.id)?;
         self.write()?;
         let who = self.caller();
-        let silent = self.transcript.0.iter().all(|t| matches!(t.who, Who::Agent { .. }));
+        let silent = self.transcript.0.iter().all(|t| matches!(t.who, Who::Agent { .. } | Who::Hub));
         let rest = self.transcript.take_new(who);
         // After talking to the human, root only needs to know if it missed something, which can also be that the
         // human heard a message that was still unanswered.
@@ -644,6 +702,14 @@ pub fn answer(hub: &Hub, agent: i64, call: i64, text: &str, refs: &[i64], silent
     found.orders.send(Order::Say { text: text.into(), refs: refs.into(), silent }).map_err(|_| anyhow!("call:{call} is over"))
 }
 
+/// The caller starts or stops to share video, which only the program that sends it knows.
+pub fn share(hub: &Hub, call: i64, on: bool) -> Result<()> {
+    let calls = hub.calls.lock().unwrap();
+    let call = calls.get(&call).filter(|c| !c.closing).context("the call is over")?;
+    ensure!(call.video, "the voice model does not take video in this call");
+    call.orders.send(Order::Video(on)).map_err(|_| anyhow!("the call is over"))
+}
+
 /// Returns false if there is no such call.
 pub fn hang_up(hub: &Hub, call: i64) -> bool {
     hub.calls.lock().unwrap().get_mut(&call).is_some_and(|c| {
@@ -678,8 +744,9 @@ pub async fn end_old(hub: Arc<Hub>, calls: Vec<VoiceCall>) {
         let told = (|| {
             // Without a final number, it is at most the time since the start.
             let seconds = closed.unwrap_or(now() - c.started_at);
-            let price = settings.as_ref().map_or(0.0, |s| s.price);
-            hub.db.set_voice_cost(c.id, seconds, seconds as f64 / 60.0 * price)?;
+            // If there was video, it may have been shared until the end.
+            let video = if c.video_seconds > 0 { (c.video_seconds + (seconds - c.seconds).max(0)).min(seconds) } else { 0 };
+            hub.db.set_voice_cost(c.id, seconds, video, settings.as_ref().map_or(0.0, |s| s.cost(seconds, video)))?;
             hub.db.end_voice_call(c.id)?;
             if hub.db.agent(c.agent_id)?.state != "destroyed" {
                 let text = over(c.id, c.line.as_deref(), "the hub restarted", "You may have missed the last part.");
@@ -738,6 +805,8 @@ enum Who {
     Voice,
     /// To the voice, which says it in its own words or keeps it to itself.
     Agent { silent: bool },
+    /// A remark about the call, which nobody said.
+    Hub,
 }
 
 struct Turn {
@@ -782,6 +851,11 @@ impl Transcript {
         self.insert(Turn { who: Who::Agent { silent }, start: at, end: at, given: text.len(), text });
     }
 
+    /// Adds something that the agent should know to understand what is said.
+    fn remark(&mut self, at: i64, text: &str) {
+        self.insert(Turn { who: Who::Hub, start: at, end: at, text: text.into(), given: 0 });
+    }
+
     fn all(&self, caller: &str) -> String {
         let line = |t: &Turn| {
             let s = t.start / 1000;
@@ -790,6 +864,7 @@ impl Transcript {
                 Who::Voice => "Voice",
                 Who::Agent { silent: false } => "Agent",
                 Who::Agent { silent: true } => "Agent, silently",
+                Who::Hub => "Note",
             };
             format!("[{:02}:{:02}] {who}: {}\n", s / 60, s % 60, t.text.trim())
         };
@@ -801,15 +876,23 @@ impl Transcript {
         self.0.iter().any(|t| t.who == Who::Caller && !t.text[t.given..].trim().is_empty())
     }
 
-    /// What was said since the last time.
+    /// What was said since the last time. Remarks wait until somebody says something.
     fn take_new(&mut self, caller: &str) -> Option<Said> {
+        if !self.0.iter().any(|t| t.who != Who::Hub && !t.text[t.given..].trim().is_empty()) {
+            return None;
+        }
         let (mut lines, mut by_caller) = (vec![], false);
         for t in &mut self.0 {
             let new = t.text[t.given..].trim();
             if !new.is_empty() {
                 by_caller |= t.who == Who::Caller;
                 let continued = if t.given > 0 { "... " } else { "" };
-                lines.push(format!("{}: {continued}{new}", if t.who == Who::Caller { caller } else { "Voice" }));
+                let who = match t.who {
+                    Who::Caller => caller,
+                    Who::Hub => "Note",
+                    _ => "Voice",
+                };
+                lines.push(format!("{who}: {continued}{new}"));
             }
             t.given = t.text.len();
         }
@@ -844,6 +927,25 @@ mod tests {
             t.all("Human"),
             "[00:01] Human: I'd like to change it.\n[00:01] Voice: Sure, go on.\n[00:03] Agent, silently: It is [00:04] Human: done\n[01:05] Human: Hello?\n"
         );
+    }
+
+    #[test]
+    fn remarks_come_with_what_is_said() {
+        let mut t = Transcript::default();
+        t.remark(500, "The human started to share video.");
+        assert!(t.take_new("Human").is_none());
+        t.add(true, 1000, 1500, "What is this?");
+        assert_eq!(t.take_new("Human").unwrap().text, "Note: The human started to share video.\nHuman: What is this?");
+        t.remark(2000, "The human stopped sharing video.");
+        assert!(t.take_new("Human").is_none());
+        assert!(t.all("Human").ends_with("[00:02] Note: The human stopped sharing video.\n"));
+    }
+
+    #[test]
+    fn video_can_be_refused() {
+        assert!(takes_video("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n"));
+        assert!(!takes_video("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\nm=video 0 UDP/TLS/RTP/SAVPF 102\r\n"));
+        assert!(!takes_video("v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"));
     }
 
     #[test]

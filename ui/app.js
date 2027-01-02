@@ -304,11 +304,11 @@ async function showMessage(m, agents) {
 /// What was said in a call with root.
 async function showTranscript(id) {
   const { text } = await api('/calls/' + id)
-  const names = { Human: 'you', Voice: 'voice', Agent: 'root to the voice', 'Agent, silently': 'root to the voice, silently' }
+  const names = { Human: 'you', Voice: 'voice', Agent: 'root to the voice', 'Agent, silently': 'root to the voice, silently', Note: '' }
   return [
     div('head', el('h1', {}, 'Your call with root')),
-    div('card said', ...text.split('\n').map(l => l.match(/^\[([\d:]+)\] (Human|Voice|Agent, silently|Agent): (.*)$/) || l && [l, '', '', l]).filter(Boolean).map(([, at, who, said]) =>
-      el('p', { className: who.startsWith('Agent') ? 'dim' : '' }, el('b', { title: at }, names[who] || ''), ' ', said)),
+    div('card said', ...text.split('\n').map(l => l.match(/^\[([\d:]+)\] (Human|Voice|Agent, silently|Agent|Note): (.*)$/) || l && [l, '', '', l]).filter(Boolean).map(([, at, who, said]) =>
+      el('p', { className: who.startsWith('Agent') || who === 'Note' ? 'dim' : '' }, el('b', { title: at }, names[who] || ''), ' ', said)),
     !text && el('p', { className: 'dim' }, 'Nobody said anything.')),
   ]
 }
@@ -507,6 +507,8 @@ async function talk() {
     if (over()) return mic.getTracks().forEach(t => t.stop())
     mine.mic = mic
     for (const track of mic.getAudioTracks()) pc.addTrack(track, mic)
+    // It has to be in the offer, but sends nothing until a screen is shared.
+    const video = pc.addTransceiver('video', { direction: 'sendonly' })
     await pc.setLocalDescription()
     // All candidates must be in the offer, but one that takes long is not worth waiting for.
     await new Promise(done => {
@@ -520,6 +522,8 @@ async function talk() {
     mine.id = id
     if (over()) return api(`/calls/${id}/end`, {})
     await pc.setRemoteDescription({ type: 'answer', sdp })
+    // Phones cannot share their screen, and older voice models take no video.
+    if (video.currentDirection === 'sendonly' && navigator.mediaDevices.getDisplayMedia) mine.video = video.sender
     // A phone that locks its screen would cut off the microphone.
     mine.lock = await navigator.wakeLock?.request('screen').catch(() => null)
     if (over()) mine.lock?.release()
@@ -536,12 +540,41 @@ function hangUp(c, reason) {
   call = undefined
   clearInterval(c.timer)
   c.mic?.getTracks().forEach(t => t.stop())
+  c.screen?.stop()
   c.pc.close()
   c.sound.srcObject = null
   c.lock?.release()
   if (c.id) api(`/calls/${c.id}/end`, {}).catch(() => {}) // it notices by itself as well
   if (reason) toast(reason)
   showCall()
+}
+
+async function shareScreen(c) {
+  // The voice only looks at some pictures, so a smooth video would be a waste.
+  const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { max: 5 } }, audio: false })
+  const [track] = stream.getVideoTracks()
+  if (call !== c) return track.stop()
+  track.contentHint = 'text' // sharp rather than smooth
+  track.onended = () => stopSharing(c).catch(e => toast(e.message, { bad: true })) // with the browser's own button
+  c.screen = track
+  try {
+    await api(`/calls/${c.id}/video`, { on: true }) // first, because it costs money from now on
+    if (c.screen === track && call === c) await c.video.replaceTrack(track)
+  } catch (e) {
+    if (call === c) await stopSharing(c).catch(() => {})
+    throw e
+  }
+}
+
+async function stopSharing(c) {
+  if (!c.screen) return
+  c.screen.onended = null
+  c.screen.stop()
+  c.screen = undefined
+  if (call !== c) return
+  showCall()
+  await c.video.replaceTrack(null)
+  await api(`/calls/${c.id}/video`, { on: false })
 }
 
 function callEvent(c, e) {
@@ -562,14 +595,30 @@ function showCall() {
   if (!call) return
   const s = Math.floor((Date.now() - call.since) / 1000)
   const muted = call.mic?.getAudioTracks().some(t => !t.enabled) || false
-  $('call-state').textContent = call.since ? `Talking to root · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}${muted ? ' · muted' : ''}` : 'Calling root …'
+  $('call-state').textContent = call.since ? `Talking to root · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}${muted ? ' · muted' : ''}${call.screen ? ' · sharing your screen' : ''}` : 'Calling root …'
   // The end of it, because that is what was just said.
   $('call-text').textContent = call.last ? (call.last === 'caller' ? 'You: ' : '') + call[call.last].trim().replace(/^.*(?=.{90}$)/s, '… ') : ''
   $('mute').textContent = muted ? 'Unmute' : 'Mute'
   $('mute').ariaPressed = String(muted)
+  $('share').hidden = !call.since || !call.video
+  $('share').textContent = call.screen ? 'Stop sharing' : 'Share screen'
 }
 $('talk').onclick = () => talk().catch(e => { if (e.message !== 'Log in first') toast(e.message, { bad: true, seconds: 10 }) })
 $('hang-up').onclick = () => hangUp(call)
+$('share').onclick = async () => {
+  const c = call
+  if (!c) return
+  $('share').disabled = true
+  try {
+    await (c.screen ? stopSharing(c) : shareScreen(c))
+  } catch (e) {
+    // Choosing nothing is not an error.
+    if (e.name !== 'NotAllowedError' && call === c) toast(e.message, { bad: true })
+  } finally {
+    $('share').disabled = false
+    showCall()
+  }
+}
 $('mute').onclick = () => { call?.mic?.getAudioTracks().forEach(t => { t.enabled = !t.enabled }); showCall() }
 
 // --- agents ---
@@ -693,11 +742,13 @@ function editVoice(voices, v) {
   voice.setAttribute('list', 'voices')
   const model = input({ value: v?.model || 'gpt-live-1.2', required: true })
   const price = input({ type: 'number', step: 'any', min: 0, required: true, value: v?.price ?? 0.05 })
+  const video = input({ type: 'number', step: 'any', min: 0, required: true, value: v?.video_price ?? 0.02 })
   const url = input({ value: v?.url || '', placeholder: 'https://api.openai.com' })
-  openForm('Voice', 'Calls use GPT-Live by OpenAI, which gets the sound, and the chat with root when you call. Agents keep their own models.', [
+  openForm('Voice', 'Calls use GPT-Live by OpenAI, which gets the sound, your screen while you share it, and the chat with root when you call. Agents keep their own models.', [
     field('OpenAI API key', key), el('label', {}, 'Voice', voice, offered, el('span', { className: 'dim' }, 'For example nuri, juni or flitz for German. All of them speak every language. Agents can choose others for their voice lines.')),
-    div('pair', field('Model', model), field('USD per minute', price)), field('URL. Empty for OpenAI itself', url),
-  ], () => api('/voice', { key: key.value, voice: voice.value.trim(), model: model.value.trim(), price: +price.value, url: url.value.trim() }))
+    div('pair', field('Model', model), field('URL. Empty for OpenAI itself', url)),
+    div('pair', field('USD per minute', price), field('More with video, USD per minute', video)),
+  ], () => api('/voice', { key: key.value, voice: voice.value.trim(), model: model.value.trim(), price: +price.value, video_price: +video.value, url: url.value.trim() }))
 }
 
 async function showModels() {
@@ -732,7 +783,7 @@ async function showModels() {
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
       ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),
     section('Voice', !voice && el('button', { className: 'quiet', onclick: () => editVoice(voices) }, 'Set up'),
-      voice ? div('meta', el('span', {}, `${voice.model}, voice ${voice.voice}`), el('span', {}, `$${voice.price} per minute`), voice_cost > 0 && el('span', {}, `${usd(voice_cost)} in 7 days`),
+      voice ? div('meta', el('span', {}, `${voice.model}, voice ${voice.voice}`), el('span', {}, `$${voice.price} per minute, $${+(voice.price + voice.video_price).toFixed(4)} with video`), voice_cost > 0 && el('span', {}, `${usd(voice_cost)} in 7 days`),
         button('Change', () => editVoice(voices, voice)), button('Delete', remove('/voice/delete', 'the voice settings')))
         : el('p', { className: 'dim' }, 'With an OpenAI API key, you can talk to root, and agents can create voice lines for calls with others.')),
   ]

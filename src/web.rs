@@ -11,10 +11,10 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
@@ -74,16 +74,18 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/calls", get(calls).post(call_root))
         .route("/calls/{id}", get(transcript))
         .route("/calls/{id}/end", post(end_call))
+        .route("/calls/{id}/video", post(share_video))
         .layer(middleware::from_fn_with_state(hub.clone(), auth))
         .route("/login", post(login));
     // Callable from any website, because the token in the URL is all that counts.
     let lines = Router::new()
         .route("/{token}", post(call_line).options(async || StatusCode::NO_CONTENT))
         .route("/{token}/{call}", delete(end_line_call).options(async || StatusCode::NO_CONTENT))
+        .route("/{token}/{call}/video", put(line_video).delete(line_video).options(async || StatusCode::NO_CONTENT))
         .layer(middleware::map_response(async |mut r: Response| {
             let allow = [
                 (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-                (header::ACCESS_CONTROL_ALLOW_METHODS, "POST, DELETE"),
+                (header::ACCESS_CONTROL_ALLOW_METHODS, "POST, PUT, DELETE"),
                 (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
                 (header::ACCESS_CONTROL_EXPOSE_HEADERS, "location"),
             ];
@@ -491,6 +493,16 @@ async fn end_call(State(hub): S, Path(id): Path<i64>, Json(_): Json<Value>) -> R
     Ok(Json(json!({})))
 }
 
+#[derive(Deserialize)]
+struct Video {
+    on: bool,
+}
+
+async fn share_video(State(hub): S, Path(id): Path<i64>, Json(v): Json<Video>) -> Reply {
+    voice::share(&hub, id, v.on).map_err(bad)?;
+    Ok(Json(json!({})))
+}
+
 /// Works like WHIP, which some WebRTC programs know: an SDP offer in, an answer out, and a URL for hanging up.
 async fn call_line(State(hub): S, Path(token): Path<String>, offer: String) -> Result<Response, Error> {
     let Some(line) = hub.db.line(&token)? else {
@@ -509,11 +521,23 @@ async fn call_line(State(hub): S, Path(token): Path<String>, offer: String) -> R
     }
 }
 
+/// Whoever has the URL of a line only controls the calls on it.
+fn is_on_line(hub: &Hub, token: &str, id: i64) -> anyhow::Result<bool> {
+    let Some(line) = hub.db.line(token)? else { return Ok(false) };
+    Ok(hub.db.voice_calls(line.agent_id)?.iter().any(|c| c.id == id && c.line.as_deref() == Some(&line.name)))
+}
+
+/// PUT when the caller starts to share video, DELETE when they stop.
+async fn line_video(State(hub): S, method: Method, Path((token, id)): Path<(String, i64)>) -> Reply {
+    if !is_on_line(&hub, &token, id)? {
+        return Err(Error(StatusCode::NOT_FOUND, "no such call".into()));
+    }
+    voice::share(&hub, id, method == Method::PUT).map_err(bad)?;
+    Ok(Json(json!({})))
+}
+
 async fn end_line_call(State(hub): S, Path((token, id)): Path<(String, i64)>) -> Reply {
-    let line = hub.db.line(&token)?;
-    let calls = line.map(|l| hub.db.voice_calls(l.agent_id).map(|calls| (l, calls))).transpose()?;
-    let mine = calls.is_some_and(|(l, calls)| calls.iter().any(|c| c.id == id && c.line.as_deref() == Some(&l.name)));
-    if !mine || !voice::hang_up(&hub, id) {
+    if !is_on_line(&hub, &token, id)? || !voice::hang_up(&hub, id) {
         return Err(Error(StatusCode::NOT_FOUND, "no such call".into()));
     }
     Ok(Json(json!({})))

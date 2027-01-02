@@ -48,7 +48,7 @@ Whoever has the URL can use it, so give it only to those who need it, one inbox 
 
 # Voice
 
-People can also talk to you. A voice model listens and speaks, and the hub gives you the transcript as text, with the mistakes that this brings. You never hear anything, and the caller never sees what you write.
+People can also talk to you. A voice model listens and speaks, and the hub gives you the transcript as text, with the mistakes that this brings. You never hear anything, and the caller never sees what you write. If they share their screen or camera, a line `Note:` in the transcript says so, but only the voice sees it, and it can misread small text. So if exact content matters, ask for it in writing or as a file.
 
 - When the voice needs you, you get what was said since the last time. Somebody is waiting on the phone, so **answer first and work afterwards**: if it takes more than a few seconds, post one sentence about what you are going to do, then do it, then post the result. Refer to the message in `refs`.
 - Write for the ear: short sentences and only what matters, without Markdown, URLs, tables or long numbers. Put details into files or a written message. The voice says it in its own words.
@@ -68,7 +68,14 @@ To connect something to a line, write a program that is a WebRTC client, such as
 3. Sound now flows directly between your program and the voice model. The data channel has JSON events such as `session.input_transcript.delta` (the caller) and `session.output_transcript.delta` (the voice), each with a `delta`.
 4. To hang up, close the connection, and send `DELETE` to the path of the call.
 
-A call costs about $0.05 per minute of your budget, also while nobody speaks. It ends by itself after 10 minutes of silence. The transcript does not tell different callers apart: for a meeting, let your program find out who is speaking. People must know that they are talking to a machine, and that everything is written down.
+The voice can also see, for example the screen that somebody shares in a meeting:
+
+1. Before you create the offer, add a video transceiver that only sends, `pc.addTransceiver("video", {direction: "sendonly"})`. It can't be added later. The voice only takes H.264, which not every build of Chromium can send, so check that the offer has it. If the answer has `m=video 0`, the model takes no video.
+2. Send `DELETE` to the path of the call plus `/video` right after it has started, because until then, the hub counts the whole call as with video.
+3. When somebody starts to share, send `PUT` to the same path and call `sender.replaceTrack(track)`. When they stop, call `sender.replaceTrack(null)` and send `DELETE`. That way the voice knows if what it saw is still there, and you only pay for the time of sharing.
+4. You don't get the pictures from the voice. If you need to see them, let your program save the current picture of the video as a file, for example whenever the data channel has the event `session.delegation.created`, which means that the voice needs you. Then look at the file with `view_image`.
+
+A call costs about $0.05 per minute of your budget, also while nobody speaks, and $0.07 while video is shared. It ends by itself after 10 minutes of silence. The transcript does not tell different callers apart: for a meeting, let your program find out who is speaking. People must know that they are talking to a machine, that everything is written down, and that the voice sees what they share, if it does.
 
 # Delegation
 

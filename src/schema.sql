@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS voice (              -- at most one row
   key TEXT NOT NULL,
   model TEXT NOT NULL,
   voice TEXT NOT NULL,
+  video_price REAL NOT NULL DEFAULT 0.02,       -- USD per minute of video, on top of the price
   price REAL NOT NULL                           -- USD per minute
 );
 
@@ -128,6 +129,7 @@ CREATE TABLE IF NOT EXISTS voice_calls (
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
   seconds INTEGER NOT NULL DEFAULT 0,           -- as billed
+  video_seconds INTEGER NOT NULL DEFAULT 0,     -- how many of them with video
   cost REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS agent_voice_calls ON voice_calls(agent_id, started_at);

@@ -125,6 +125,7 @@ pub struct VoiceCall {
     pub started_at: i64,
     pub ended_at: Option<i64>,
     pub seconds: i64,
+    pub video_seconds: i64,
     pub cost: f64,
 }
 
@@ -213,7 +214,7 @@ fn line(r: &Row) -> rusqlite::Result<Line> {
     })
 }
 
-const CALL: &str = "id, agent_id, line, session, started_at, ended_at, seconds, cost";
+const CALL: &str = "id, agent_id, line, session, started_at, ended_at, seconds, video_seconds, cost";
 
 fn call(r: &Row) -> rusqlite::Result<VoiceCall> {
     Ok(VoiceCall {
@@ -224,7 +225,8 @@ fn call(r: &Row) -> rusqlite::Result<VoiceCall> {
         started_at: r.get(4)?,
         ended_at: r.get(5)?,
         seconds: r.get(6)?,
-        cost: r.get(7)?,
+        video_seconds: r.get(7)?,
+        cost: r.get(8)?,
     })
 }
 
@@ -265,6 +267,12 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "voice_lines")? && !db.column_exists(None, "voice_lines", "voice")? {
         db.execute_batch("ALTER TABLE voice_lines ADD COLUMN voice TEXT NOT NULL DEFAULT ''")?;
+    }
+    if db.table_exists(None, "voice")? && !db.column_exists(None, "voice", "video_price")? {
+        db.execute_batch("ALTER TABLE voice ADD COLUMN video_price REAL NOT NULL DEFAULT 0.02")?;
+    }
+    if db.table_exists(None, "voice_calls")? && !db.column_exists(None, "voice_calls", "video_seconds")? {
+        db.execute_batch("ALTER TABLE voice_calls ADD COLUMN video_seconds INTEGER NOT NULL DEFAULT 0")?;
     }
     // What the human says in calls used to be part of the chat.
     if db.table_exists(None, "voice_calls")? {
@@ -741,9 +749,9 @@ impl Db {
     // --- voice ---
 
     pub fn voice(&self) -> Result<Option<Settings>> {
-        let sql = "SELECT url, key, model, voice, price FROM voice";
+        let sql = "SELECT url, key, model, voice, price, video_price FROM voice";
         let found = self.query(sql, [], |r| {
-            Ok(Settings { url: r.get(0)?, key: r.get(1)?, model: r.get(2)?, voice: r.get(3)?, price: r.get(4)? })
+            Ok(Settings { url: r.get(0)?, key: r.get(1)?, model: r.get(2)?, voice: r.get(3)?, price: r.get(4)?, video_price: r.get(5)? })
         });
         Ok(found?.pop())
     }
@@ -751,9 +759,9 @@ impl Db {
     /// An empty key keeps the old one.
     pub fn save_voice(&self, s: &Settings) -> Result<()> {
         self.exec(
-            "INSERT INTO voice (id, url, key, model, voice, price) VALUES (1, ?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (id) DO UPDATE SET url = ?1, key = CASE WHEN ?2 = '' THEN key ELSE ?2 END, model = ?3, voice = ?4, price = ?5",
-            params![s.url, s.key, s.model, s.voice, s.price],
+            "INSERT INTO voice (id, url, key, model, voice, price, video_price) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (id) DO UPDATE SET url = ?1, key = CASE WHEN ?2 = '' THEN key ELSE ?2 END, model = ?3, voice = ?4, price = ?5, video_price = ?6",
+            params![s.url, s.key, s.model, s.voice, s.price, s.video_price],
         )?;
         Ok(())
     }
@@ -798,8 +806,8 @@ impl Db {
         self.exec("UPDATE voice_calls SET session = ?2 WHERE id = ?1", params![id, session]).map(drop)
     }
 
-    pub fn set_voice_cost(&self, id: i64, seconds: i64, cost: f64) -> Result<()> {
-        self.exec("UPDATE voice_calls SET seconds = ?2, cost = ?3 WHERE id = ?1", params![id, seconds, cost]).map(drop)
+    pub fn set_voice_cost(&self, id: i64, seconds: i64, video_seconds: i64, cost: f64) -> Result<()> {
+        self.exec("UPDATE voice_calls SET seconds = ?2, video_seconds = ?3, cost = ?4 WHERE id = ?1", params![id, seconds, video_seconds, cost]).map(drop)
     }
 
     pub fn end_voice_call(&self, id: i64) -> Result<()> {
@@ -1035,7 +1043,7 @@ mod tests {
         assert!(db.claim_budget_notice(child).unwrap());
         assert!(!db.claim_budget_notice(child).unwrap());
         let call = db.create_voice_call(child, None).unwrap();
-        db.set_voice_cost(call, 60, 0.5).unwrap();
+        db.set_voice_cost(call, 60, 0, 0.5).unwrap();
         assert_eq!(db.spent_today(root).unwrap(), 4.5); // talking counts as well
         db.destroy(child).unwrap();
         assert_eq!(db.spent_today(root).unwrap(), 4.5); // destroying does not refund
@@ -1124,7 +1132,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("quiet_at INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("question TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("quiet_at INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("question TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT") && !l.contains("video_"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();
@@ -1133,6 +1141,8 @@ mod tests {
             "INSERT INTO agents (id, name, brief, budget, disk_limit, created_at) VALUES (1, 'root', '', 1, 1, 0);
              INSERT INTO webhooks (token, agent_id, name) VALUES ('t', 1, 'ci');
              INSERT INTO voice_lines (token, agent_id, name, callers, instructions, greeting) VALUES ('v', 1, 'phone', '', '', '');
+             INSERT INTO voice (id, url, key, model, voice, price) VALUES (1, '', 'k', 'm', 'nuri', 0.05);
+             INSERT INTO voice_calls (agent_id, started_at) VALUES (1, 0);
              INSERT INTO messages (via, to_id, body, created_at) VALUES ('webhook:ci', 1, 'hi', 0);
              INSERT INTO messages (via, to_id, body, created_at) VALUES ('human', 1, '[Spoken in call:12]' || char(10) || 'Human: [hm]', 0);",
         )
@@ -1143,6 +1153,8 @@ mod tests {
             assert_eq!(db.since_dream(1).unwrap(), (0, 0));
             assert_eq!(db.inbox("t").unwrap().unwrap().name, "ci");
             assert_eq!(db.line("v").unwrap().unwrap().voice, "");
+            assert_eq!(db.voice().unwrap().unwrap().video_price, 0.02);
+            assert_eq!(db.human_calls().unwrap()[0].video_seconds, 0);
             assert_eq!(db.search(1, "", &[1], 1).unwrap()[0].via.as_deref(), Some("inbox:ci"));
             let spoken = &db.search(1, "", &[2], 1).unwrap()[0];
             assert_eq!((spoken.via.as_deref(), spoken.body.as_str()), (Some("human in call:12"), "Human: [hm]"));
