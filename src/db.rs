@@ -695,18 +695,6 @@ impl Db {
         self.query(&sql, params![limit, open], message)
     }
 
-    /// What root and the human said to each other, in writing and in calls, newest first. Without what root has not
-    /// finished, because it sees that anyway.
-    pub fn with_human(&self, root: i64, limit: i64) -> Result<Vec<Message>> {
-        let sql = format!(
-            "SELECT {MESSAGE} FROM messages WHERE (to_id IS NULL AND to_url IS NULL)
-             OR (to_id = ?1 AND handled_at IS NOT NULL AND (via = 'human' OR via LIKE 'human in call:%'))
-             OR (from_id = ?1 AND to_url IN (SELECT 'call:' || id FROM voice_calls WHERE line IS NULL))
-             ORDER BY id DESC LIMIT ?2"
-        );
-        self.query(&sql, [root, limit], message)
-    }
-
     /// What the human has neither answered nor marked as done, oldest first.
     pub fn unanswered(&self) -> Result<Vec<Message>> {
         let sql = format!(
@@ -1107,29 +1095,6 @@ mod tests {
         assert_eq!((m.text().as_str(), m.question), ("Ship it?\n- Yes\n- No", Some(q)));
         assert!(db.message(news).unwrap().unwrap().question.is_none() && db.message(99).unwrap().is_none());
         assert_eq!(serde_json::from_str::<Question>("{}").unwrap(), Question::default());
-    }
-
-    #[test]
-    fn root_sees_the_conversation_with_the_human() {
-        let (db, root, child, _) = db();
-        let post = |from, to| db.post(from, to, "x", &[], &[], &[], None).unwrap();
-        let (mine, theirs) = (db.create_voice_call(root, None).unwrap(), db.create_voice_call(root, Some("phone")).unwrap());
-        let said = post(From::HumanCall(mine), Some(root));
-        let asked = post(From::Human, Some(root));
-        let answered = post(From::Agent(root), None);
-        let spoken = db.post_outside(root, &format!("call:{mine}"), "x", &[]).unwrap();
-        db.post_outside(root, &format!("call:{theirs}"), "x", &[]).unwrap();
-        post(From::Agent(root), Some(child));
-        for from in [From::Agent(child), From::Call(theirs)] {
-            db.finish(Some(root), post(from, Some(root))).unwrap();
-        }
-        post(From::Human, Some(root)); // not finished
-        for id in [said, asked] {
-            db.finish(Some(root), id).unwrap();
-        }
-        let ids = |limit| db.with_human(root, limit).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
-        assert_eq!(ids(10), [spoken, answered, asked, said]);
-        assert_eq!(ids(2), [spoken, answered]);
     }
 
     #[test]

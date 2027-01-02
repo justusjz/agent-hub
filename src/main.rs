@@ -427,11 +427,6 @@ impl Hub {
 
     /// A message as an agent sees it.
     fn render(&self, me: &Agent, m: &Message) -> Result<String> {
-        self.render_up_to(me, m, 50_000, true)
-    }
-
-    /// At most so many characters of it. `quote`: with what the human refers to.
-    fn render_up_to(&self, me: &Agent, m: &Message, length: usize, quote: bool) -> Result<String> {
         let name = |id: Option<i64>| -> Result<String> {
             Ok(match id {
                 Some(id) if id == me.id => "you".into(),
@@ -458,12 +453,12 @@ impl Hub {
         let refs = if refs.is_empty() { refs } else { format!(" refs=\"{refs}\"") };
         // The body must not be able to end this message and fake another one.
         let whole = m.text();
-        let mut body: String = whole.chars().take(length).collect();
+        let mut body: String = whole.chars().take(50_000).collect();
         if body.len() < whole.len() {
             body += "\n[cut off]";
         }
         // An answer like "yes" says nothing to an agent that does not remember what it asked.
-        if quote && m.via.as_deref() == Some("human") {
+        if m.via.as_deref() == Some("human") {
             for &r in &m.refs {
                 if let Some(about) = self.db.message(r)?.filter(Message::is_to_human) {
                     let start: String = about.text().chars().take(1500).collect();

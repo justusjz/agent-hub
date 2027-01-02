@@ -18,9 +18,6 @@ use anthropic::{
 use anyhow::{Result, anyhow};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// How much of the conversation with the human root sees in a fresh context: messages, characters of all together and of each.
-const RECENT: (i64, usize, usize) = (60, 40_000, 3000);
-
 /// How a run ended.
 pub enum Outcome {
     Done,
@@ -186,7 +183,8 @@ pub async fn run(hub: Arc<Hub>, me: Agent, run: i64) -> Result<Outcome> {
 fn take_notes(why: &str, idle: bool) -> String {
     let after = if idle { "The next message will wake you" } else { "You will be woken again right away" };
     format!(
-        "[hub] {why} After this you will forget the whole conversation. Go through it now and write to ~/MEMORY.md and ~/notes/ \
+        "[hub] {why} After this you will forget the whole conversation, and only have your notes. None of these messages will be shown to you \
+         again, except those that are unfinished. Go through it now and write to ~/MEMORY.md and ~/notes/ \
          what will matter later and is not there yet: what your parent told you, also in passing, decisions and their \
          reasons, the state of every open topic, what you promised, and what you found out. If everything is there, write \
          nothing. Don't start anything new and don't tell anyone about this. Then end the run by replying without a tool \
@@ -197,12 +195,16 @@ fn take_notes(why: &str, idle: bool) -> String {
 /// What an agent should know when it wakes up, by topic.
 type Situation = Vec<(&'static str, String)>;
 
-/// Topics that are only for a fresh context, because the agent knows them from the conversation itself.
-const ONLY_FRESH: [&str; 2] = ["memory", "recent-conversation-with-the-human"];
+/// Only for a fresh context, because afterwards the agent knows what it changed.
+const ONLY_FRESH: &str = "memory";
 
 /// A fresh context: everything, and all unfinished messages.
 fn start(hub: &Hub, me: &Agent, situation: &Situation) -> Result<(String, Vec<Message>)> {
-    let mut s = format!("It is {}.\n\n", crate::time(crate::db::now()));
+    let mut s = format!(
+        "It is {}. This is a fresh context: of everything before, you only have your notes and what is below. Look up the rest \
+         with search_messages and in ~/logs.\n\n",
+        crate::time(crate::db::now())
+    );
     if let Some((outcome, at)) = hub.db.last_run(me.id)? {
         s += &format!("Your last run ended {}: {outcome}. What happened in it is in ~/logs.\n", crate::time(at));
     }
@@ -246,7 +248,7 @@ fn carry_on(hub: &Hub, me: &Agent, context: &mut Context, situation: &Situation)
 fn changes<'a>(before: &'a BTreeMap<String, String>, now: &'a Situation) -> Vec<(&'a str, Option<String>)> {
     let gone = before.keys().filter(|name| !now.iter().any(|(n, _)| n == name)).map(|name| (name.as_str(), None));
     let new = now.iter().filter(|(name, text)| before.get(*name) != Some(text)).map(|(name, text)| (*name, Some(text.clone())));
-    gone.chain(new).filter(|(name, _)| !ONLY_FRESH.contains(name)).collect()
+    gone.chain(new).filter(|(name, _)| *name != ONLY_FRESH).collect()
 }
 
 async fn situation(hub: &Hub, me: &Agent, model: &Model) -> Result<Situation> {
@@ -298,7 +300,6 @@ async fn situation(hub: &Hub, me: &Agent, model: &Model) -> Result<Situation> {
     add("voice-calls", "", &voice::running(hub, me.id)?);
     add("background-tasks", "", &tools::running_tasks(hub, me.id)?);
     if me.parent_id.is_none() && hub.cfg.parent_url.is_none() {
-        add("recent-conversation-with-the-human", "", &recent(hub, me)?);
         let unanswered = db.unanswered()?;
         let lines = unanswered.iter().rev().take(50).rev().map(|m| {
             let start: String = m.body.chars().take(300).collect();
@@ -309,23 +310,6 @@ async fn situation(hub: &Hub, me: &Agent, model: &Model) -> Result<Situation> {
     }
     // It is kept in a file, where secrets have no business either.
     all.into_iter().map(|(name, text)| Ok((name, secrets::hide(hub, me.id, text)?))).collect()
-}
-
-/// The end of the conversation between root and the human, over all topics, oldest first. Without it, root would only
-/// know the topic of the message that woke it.
-fn recent(hub: &Hub, me: &Agent) -> Result<String> {
-    let (count, all, each) = RECENT;
-    let (mut messages, mut length) = (vec![], 0);
-    for m in hub.db.with_human(me.id, count)? {
-        let text = hub.render_up_to(me, &m, each, false)?;
-        length += text.chars().count();
-        if length > all {
-            break;
-        }
-        messages.push(text);
-    }
-    messages.reverse();
-    Ok(messages.join("\n"))
 }
 
 /// Saves what the call cost. Returns the size of the context so far, in tokens.

@@ -583,7 +583,7 @@ def main():
     check("a dream does not lead to the next one", len(dreams()) <= 2, len(dreams()))
     check("the logs of destroyed agents stay", len(http(f"{HUB}/api/runs/{old_run}")[1]["log"]) > 100)
 
-    # Quiet: every agent takes notes before it forgets, and root still gets the conversation
+    # Quiet: every agent takes notes before it forgets
     env.update(DREAM_RUNS="0", CONTEXT_SECONDS="6")
     sh(*COMPOSE, "up", "-d", "--no-build", "--no-deps", "hub")
     wait("the hub is up once more", lambda: http(HUB + "/")[0] == 200)
@@ -595,8 +595,10 @@ def main():
     check("and only once", outcomes("worker")[1] == "done")
     human("which path was it?")
     context = wait("the next message starts a fresh one", lambda: [m for m in about("which path was it?") if len(m) == 1])[0]
-    recent = json.dumps(context).split("<recent-conversation-with-the-human>")[-1].split("</recent")[0]
-    check("with the recent conversation", "we use the blue path" in recent, recent[-800:])
+    fresh = json.dumps(context)
+    check("which says that only the notes are left", "you only have your notes" in fresh and fresh.count("we use the blue path") <= 1, fresh[:800]) # once as open news
+    human(script([["search_messages", {"text": "use the blue path"}]], [FINISH]))
+    wait("but it can look up old messages", lambda: re.search(r'<message id="#\d+" from="you" to="parent".*\nwe use the blue path', outputs("root")))
     wait("nobody forgets without having been asked", lambda: outcomes("root")[0] == notes)
 
     check("a copy of the database for backups", os.path.getsize(f"{DATA}/backup.db") > 10000)
