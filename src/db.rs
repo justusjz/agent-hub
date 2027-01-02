@@ -251,6 +251,9 @@ fn migrate(db: &Connection) -> Result<()> {
     if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "memory_limit")? {
         db.execute_batch("ALTER TABLE agents ADD COLUMN memory_limit REAL")?;
     }
+    if db.table_exists(None, "agents")? && !db.column_exists(None, "agents", "quiet_at")? {
+        db.execute_batch("ALTER TABLE agents ADD COLUMN quiet_at INTEGER")?;
+    }
     if db.table_exists(None, "messages")? && !db.column_exists(None, "messages", "images")? {
         db.execute_batch("ALTER TABLE messages ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")?;
     }
@@ -401,6 +404,10 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_quiet_at(&self, id: i64, at: Option<i64>) -> Result<()> {
+        self.exec("UPDATE agents SET quiet_at = ?2 WHERE id = ?1", params![id, at]).map(drop)
+    }
+
     pub fn reset_failures(&self, id: i64) -> Result<()> {
         self.exec("UPDATE agents SET failures = 0 WHERE id = ?1", [id])?;
         Ok(())
@@ -414,7 +421,8 @@ impl Db {
                UNION ALL SELECT a.id, depth + 1 FROM agents a JOIN t ON a.parent_id = tid)
              SELECT {AGENT} FROM agents JOIN t ON tid = id
              WHERE state = 'active' AND CASE WHEN retry_at IS NOT NULL THEN retry_at <= ?1
-               ELSE EXISTS (SELECT 1 FROM messages WHERE to_id = agents.id AND delivered_at IS NULL AND handled_at IS NULL)
+               ELSE coalesce(quiet_at <= ?1, 0)
+                 OR EXISTS (SELECT 1 FROM messages WHERE to_id = agents.id AND delivered_at IS NULL AND handled_at IS NULL)
              END ORDER BY depth, id"
         );
         self.query(&sql, [now()], agent)
@@ -867,7 +875,7 @@ impl Db {
     // --- runs ---
 
     pub fn begin_run(&self, agent: i64) -> Result<i64> {
-        self.exec("UPDATE agents SET retry_at = NULL WHERE id = ?1", [agent])?;
+        self.exec("UPDATE agents SET retry_at = NULL, quiet_at = NULL WHERE id = ?1", [agent])?;
         let db = self.0.lock().unwrap();
         db.execute("INSERT INTO runs (agent_id, started_at) VALUES (?1, ?2)", [agent, now()])?;
         Ok(db.last_insert_rowid())
@@ -1013,6 +1021,20 @@ mod tests {
     }
 
     #[test]
+    fn agents_wake_after_a_quiet_time() {
+        let (db, _, child, _) = db();
+        db.set_quiet_at(child, Some(now() + 100)).unwrap();
+        assert!(runnable(&db).is_empty());
+        db.set_quiet_at(child, Some(now())).unwrap();
+        assert_eq!(runnable(&db), [child]);
+        db.stop(child).unwrap();
+        assert!(runnable(&db).is_empty());
+        db.activate(child).unwrap();
+        db.begin_run(child).unwrap();
+        assert!(runnable(&db).is_empty());
+    }
+
+    #[test]
     fn spending_counts_for_all_ancestors() {
         let (db, root, child, grandchild) = db();
         let run = db.begin_run(grandchild).unwrap();
@@ -1137,7 +1159,7 @@ mod tests {
             .replace("inboxes", "webhooks")
             .replace("  description TEXT NOT NULL DEFAULT '',", "")
             .lines()
-            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("question TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
+            .filter(|l| !l.contains("to_url TEXT") && !l.contains("dreamed INTEGER") && !l.contains("quiet_at INTEGER") && !l.contains("model_id") && !l.contains("memory_limit") && !l.contains("images TEXT") && !l.contains("files TEXT") && !l.contains("question TEXT") && !l.contains("voice TEXT NOT NULL DEFAULT"))
             .collect::<Vec<_>>()
             .join("\n");
         let db = Connection::open(&path).unwrap();

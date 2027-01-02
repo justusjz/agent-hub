@@ -41,6 +41,7 @@ services:
       # MAX_RUNS: 4             # agents working at the same time, not counting root
       # MAX_AGENTS: 50
       # DREAM_RUNS: 20          # runs after which an agent dreams, 0 for never
+      # CONTEXT_SECONDS: 240    # of quiet, after which an agent takes notes and forgets the conversation
       # AGENT_MEMORY: 2g        # RAM per container, unless changed for an agent
       # AGENT_CPUS: 2           # per container
       # PARENT_URL: ""          # an inbox on another hub, if this hub's root has a parent there

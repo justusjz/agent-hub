@@ -20,6 +20,9 @@ pub struct Config {
     pub max_agents: usize,
     /// An agent dreams after this many runs. 0: never.
     pub dream_runs: i64,
+    /// An agent keeps its context until nothing happened for this long. Providers cache it for 5 minutes, and
+    /// afterwards, taking notes would be expensive.
+    pub context_seconds: i64,
     /// Wait this long after a failed run, and longer after each further failure.
     pub retry_seconds: i64,
     pub agent_image: String,
@@ -138,6 +141,7 @@ impl Config {
             max_runs: or("MAX_RUNS", 4)?,
             max_agents: or("MAX_AGENTS", 50)?,
             dream_runs: or("DREAM_RUNS", 20)?,
+            context_seconds: or("CONTEXT_SECONDS", 240)?,
             retry_seconds: or("RETRY_SECONDS", 60)?,
             agent_prefix: or("AGENT_PREFIX", "agent".into())?,
             agent_image: or("AGENT_IMAGE", "agent-hub-agent".into())?,

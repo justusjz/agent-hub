@@ -8,6 +8,7 @@ mod docker;
 mod log;
 mod files;
 mod images;
+mod memory;
 mod models;
 mod notes;
 mod secrets;
@@ -233,8 +234,11 @@ impl Hub {
         };
         let path = self.db.path(a.id)?.join("/");
         match result {
-            Ok(Outcome::Done) => {
-                self.db.end_run(run, "done")?;
+            Ok(ref outcome @ (Outcome::Done | Outcome::TookNotes)) => {
+                let done = matches!(outcome, Outcome::Done);
+                self.db.end_run(run, if done { "done" } else { "took notes, and starts fresh next time" })?;
+                // Before its context is deleted, the agent is asked to take notes.
+                self.db.set_quiet_at(a.id, done.then(|| now() + self.cfg.context_seconds))?;
                 self.db.reset_failures(a.id)?;
                 self.db.finish_task_messages(a.id)?;
                 self.api_down.lock().unwrap().remove(&0);
@@ -272,6 +276,10 @@ impl Hub {
                 self.db.end_run(run, &format!("failed: {e:#}"))?;
                 let failures = a.failures + 1;
                 self.db.retry(a.id, now() + self.cfg.retry_seconds * failures * failures, failures)?;
+                if failures >= MAX_FAILURES - 1 {
+                    // Something in its context may be the reason, and then it could not take notes either. The last try is without.
+                    memory::forget(self, a.id)?;
+                }
                 if failures >= MAX_FAILURES {
                     self.db.stop(a.id)?;
                     let text = format!(
@@ -282,9 +290,9 @@ impl Hub {
                 }
             }
         }
-        let memory = self.commit(a).await;
+        let notes = self.commit(a).await;
         if self.db.last_run(a.id)?.is_some_and(|(outcome, _)| outcome == "done") {
-            self.maybe_dream(a, run, memory)?;
+            self.maybe_dream(a, run, notes)?;
         }
         Ok(())
     }

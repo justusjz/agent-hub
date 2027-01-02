@@ -9,8 +9,9 @@ schedules or servers, is code the agents write themselves.
 
 ## The whole model
 
-- **An agent** is a directory, an Arch Linux container and a place in the tree. It remembers nothing
-  between runs except its files: a short `MEMORY.md` that it always sees, notes that it looks up, and a
+- **An agent** is a directory, an Arch Linux container and a place in the tree. It remembers the conversation as long
+  as messages keep coming. After 4 minutes of quiet, or when its context is nearly full, it is asked to take notes and
+  then starts fresh. What stays are its files: a short `MEMORY.md` that it always sees, notes that it looks up, and a
   log of every run. After every 20 runs it dreams: it goes through the logs and puts its
   memory in order.
 - **A message** goes from an agent to its parent, a child or an inbox. It has a number and can refer to others.
@@ -59,7 +60,7 @@ The page *Home* works like a call, just in writing. It does not show the convers
 
 The box below is for everything else, also for many questions at once, such as "yes to everything about the server, and
 drop the rest". Root then takes them off the page, as it does with those that are outdated. If you want to know something
-from earlier, ask root. In every run, it sees the last 60 messages between you, or as many as fit into 40,000 characters, over
+from earlier, ask root. When it starts fresh, it sees the last 60 messages between you, or as many as fit into 40,000 characters, over
 all topics, and its own notes. It can search the rest. The records are still on root's page under *Agents*: the last 100 messages, and what was said in calls.
 
 ## Models
@@ -120,10 +121,12 @@ also send it somewhere or print it in another form. Give tokens as few permissio
 | It uses more than the limit | Stops the agent and its container, and tells its parent |
 | The machine's disk is almost full | Stops whichever agent is writing a lot, and tells you |
 | A model provider fails | Agents that use it retry every 5 minutes, and you are told once |
-| The context is nearly full | The agent saves its state and continues in a fresh run |
-| The hub restarts | Interrupted runs are repeated from the beginning |
+| The context is nearly full | The agent takes notes and continues in a fresh run |
+| The hub restarts | Interrupted runs carry on from their last step |
 
-A repeated run sees its unfinished messages again, so an action from the first attempt can happen twice.
+The step that was interrupted is repeated, so an action can happen twice. After two failed runs, the
+last try is with a fresh context and without taking notes, because something in the old one may be the reason. The logs still
+have everything.
 
 The *Agents* page shows every message, run and command, and lets you stop agents or change limits.
 Budgets are checked before each model call, so agents running at that moment can exceed them slightly.
@@ -135,6 +138,7 @@ They are calculated from list prices. Also set a spend limit in the Anthropic Co
 $DATA_DIR/hub.db                            agents, messages, costs, API keys of models and voice
 $DATA_DIR/agents/root/home                  root's home directory
 $DATA_DIR/agents/root/logs                  one text file for each run and each call
+$DATA_DIR/agents/root/context.json          what it remembers of the conversation at the moment
 $DATA_DIR/agents/root/children/x/home       its child x, and so on
 $DATA_DIR/uploads                           what you sent and got in messages, never deleted
 $DATA_DIR/destroyed                         directories of destroyed agents, delete them when you like
@@ -169,6 +173,7 @@ that owns it. Its root then reports there instead of to a human, and creates an 
 |---|---|
 | `src/main.rs` | When agents run, what happens after a run, outgoing messages |
 | `src/agent.rs` | One run: what the agent sees, and the model loop |
+| `src/memory.rs` | The context that carries on between runs |
 | `src/tools.rs` | The tools |
 | `src/docker.rs` | Containers |
 | `src/task.rs`, `src/task.sh` | Commands of agents, which move to the background after 5 seconds |

@@ -30,7 +30,7 @@ const MAX_FILE: u64 = 30 << 20;
 /// Larger ones become JPEGs, because every request contains all images of the run.
 const MAX_PNG: usize = 200_000;
 const MAX_JPEG: usize = 450_000;
-/// In one run. Keeps requests below the API's 32 MB.
+/// In one context. Keeps requests below the API's 32 MB.
 pub const MAX_COUNT: usize = 50;
 
 /// Images can need a lot of memory, so the hub opens one at a time.

@@ -33,6 +33,7 @@ CREATE TABLE IF NOT EXISTS agents (
   state TEXT NOT NULL DEFAULT 'active',         -- active | stopped | destroyed
   failures INTEGER NOT NULL DEFAULT 0,          -- consecutive failed runs
   retry_at INTEGER,                             -- wake at this time even without new messages
+  quiet_at INTEGER,                             -- wake at this time to take notes, unless something happens before
   budget_notice INTEGER NOT NULL DEFAULT 0,     -- start of the day of the last budget notice
   dreamed INTEGER NOT NULL DEFAULT 0,           -- the last run before the last dream
   memory_limit REAL,                            -- GB of RAM, NULL: the default

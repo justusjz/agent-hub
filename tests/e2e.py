@@ -64,6 +64,7 @@ def post(to, body, refs=()): return ["post_message", {"to": to, "body": body, "r
 
 
 FINISH = ["finish_messages", {"ids": [-1]}]
+FULL = {"tokens": 160000, "do": []} # the model ends the run with a context that is nearly full
 
 
 def results(url, runs):
@@ -107,7 +108,7 @@ def main():
         "pricey": script({"tokens": 100000, "do": [bash("true")]}, [FINISH]),
         "full": script({"tokens": 160000, "do": [bash("true")]}, [bash("echo saved >MEMORY.md"), FINISH]),
         "wordy": script({"stop": "max_tokens"}, [FINISH]),
-        "evil": script([bash(f"ln -s {DATA}/hub.db MEMORY.md; ln -s / notes; rm -rf children; ls -la")], [FINISH]),
+        "evil": script([bash(f"ln -s {DATA}/hub.db MEMORY.md; ln -s / notes; rm -rf children; ls -la")], [FINISH], FULL),
         "hog": script([bash("sleep 3; head -c 45M /dev/urandom >a; sleep 3; head -c 20M /dev/urandom >/b; sleep 100")], [FINISH]),
         "doomed": script([make("grandchild")], [post("grandchild", "hello"), bash("echo kept >file")], [bash("sleep 301"), ["wait", {}]]),
     }
@@ -162,7 +163,7 @@ def main():
     check("a reply that is too long is retried", outcomes("wordy") == ["done"] and "cut off and discarded" in seen())
 
     # Isolation
-    wait("evil finishes", lambda: outcomes("evil") == ["done"])
+    wait("evil finishes", lambda: outcomes("evil") == ["took notes, and starts fresh next time"])
     human_id = human(script([post("evil", "again")], [FINISH]))
     wait("evil runs again", lambda: len(outcomes("evil")) == 2 and outcomes("evil")[0] == "done")
     check("a symlink as memory reveals nothing", "SQLite format" not in seen() and "CREATE TABLE" not in seen())
@@ -256,7 +257,7 @@ def main():
     ids = {n: agents()[n]["id"] for n in ("root", "worker", "evil")}
     human(script([["share_secret", {"name": "NOPE", "child": "worker"}]], [["wait", {"timeout": 60}]], [["share_secret", {"name": "TOKEN", "child": "worker"}]],
                  [bash("cat secrets/TOKEN; echo; stat -c %a secrets/TOKEN; wc -c <secrets/TOKEN; cat children/worker/home/secrets/TOKEN; cat secrets/TOKEN | tr 0-9 a-j; echo; cat secrets/TOKEN >&2; sleep 6; cat secrets/TOKEN"), ["wait", {}]],
-                 [bash("cat secrets/TOKEN >MEMORY.md")], [FINISH]))
+                 [bash("cat secrets/TOKEN >MEMORY.md")], [FINISH], FULL))
     wait("a secret that is not there", lambda: "there is no file ~/secrets/NOPE" in outputs("root"))
     check("the human stores a secret", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "TOKEN", "value": value + "\n"})[0] == 200)
     check("bad names are refused", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "../x", "value": value})[0] == 400)
@@ -507,14 +508,15 @@ def main():
     wait("root can take a question back", lambda: day["id"] not in [m["id"] for m in opened()])
     check("there is no message 99999", http(HUB + "/api/messages/99999")[0] == 404)
 
-    # Two topics at once: in a new run, root still knows what was finished in the other one
+    # The context carries on, so root knows one topic while it talks about the other
     one = human(script([post("parent", "noted about the other path"), FINISH]) + "\nWe dropped OpenAI on that path")
-    wait("the first topic is finished", lambda: told("noted about the other path") and outcomes("root")[0] == "done" and not agents()["root"]["running"])
-    human("The ticket is about removing OpenAI")
-    def fresh(): return [t for r in http(API)[1]["requests"] for t in [json.dumps(r["messages"][0])] if "The ticket is about removing OpenAI" in t.split("Your unfinished messages:")[-1]]
-    context = wait("root starts a run for the second", fresh)[0].split("Your unfinished messages:")[0].split("<recent-conversation-with-the-human>")[-1]
-    check("and sees both sides of the first", f'id=\\"#{one}\\"' in context and "We dropped OpenAI on that path" in context and 'to=\\"parent\\"' in context and "noted about the other path" in context, context[-1500:])
-    check("as well as what was said in calls", "Remember the milk." in context and "The build is green." in context)
+    wait("the first topic is finished", lambda: told("noted about the other path") and not agents()["root"]["running"])
+    two = human("The ticket is about removing OpenAI")
+    def about(text): return [r["messages"] for r in http(API)[1]["requests"] if text in json.dumps(r["messages"][-1]).split("Your unfinished messages:")[-1]]
+    context = wait("root is woken for the second", lambda: about("The ticket is about removing OpenAI"))[0]
+    before = json.dumps(context[:-1])
+    check("in the same conversation", "We dropped OpenAI on that path" in before and "noted about the other path" in before and "You are woken again" in json.dumps(context[-1]))
+    check("without repeating what did not change", "<brief>" not in json.dumps(context[-1]) and "<memory" not in json.dumps(context[-1]))
 
     # Only what an agent posts is sent. The scripted model always ends with the text "ok".
     human(script([post("parent", "posted answer"), FINISH]))
@@ -554,6 +556,7 @@ def main():
     wait("calls end when the hub restarts", lambda: all(s["closed"] for s in live()) and any("because the hub restarted" in m["body"] for m in details("worker")["messages"]))
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
     wait("background tasks survive it", lambda: any(b.endswith("outlived the hub") for b in results_of()))
+    check("it carries on where it was", any("Your last run did not end normally: interrupted" in json.dumps(r["messages"]) and "sleep 25; echo outlived" in json.dumps(r["messages"][:-1]) for r in http(API)[1]["requests"]))
     check("and recorded", any("interrupted" in (o or "") for o in outcomes("root")))
     wait("a new container is set up", lambda: "/setup-ran" in sh("docker", "exec", worker, "ls", "/setup-ran", "/start-ran", check=False))
     check("with its RAM limit", ram("worker") == 1)
@@ -579,6 +582,22 @@ def main():
     time.sleep(3)
     check("a dream does not lead to the next one", len(dreams()) <= 2, len(dreams()))
     check("the logs of destroyed agents stay", len(http(f"{HUB}/api/runs/{old_run}")[1]["log"]) > 100)
+
+    # Quiet: every agent takes notes before it forgets, and root still gets the conversation
+    env.update(DREAM_RUNS="0", CONTEXT_SECONDS="6")
+    sh(*COMPOSE, "up", "-d", "--no-build", "--no-deps", "hub")
+    wait("the hub is up once more", lambda: http(HUB + "/")[0] == 200)
+    human(script([post("worker", script([FINISH])), post("parent", "we use the blue path"), FINISH]))
+    notes = "took notes, and starts fresh next time"
+    wait("root and its child take notes", lambda: outcomes("root")[0] == outcomes("worker")[0] == notes)
+    asked = [r["messages"] for r in http(API)[1]["requests"] if "It has been quiet for a while" in json.dumps(r["messages"][-1])]
+    check("in the old conversation", len(asked) >= 2 and all(len(m) > 1 for m in asked), str([len(m) for m in asked]))
+    check("and only once", outcomes("worker")[1] == "done")
+    human("which path was it?")
+    context = wait("the next message starts a fresh one", lambda: [m for m in about("which path was it?") if len(m) == 1])[0]
+    recent = json.dumps(context).split("<recent-conversation-with-the-human>")[-1].split("</recent")[0]
+    check("with the recent conversation", "we use the blue path" in recent, recent[-800:])
+    wait("nobody forgets without having been asked", lambda: outcomes("root")[0] == notes)
 
     check("a copy of the database for backups", os.path.getsize(f"{DATA}/backup.db") > 10000)
 
