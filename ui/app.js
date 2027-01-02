@@ -152,7 +152,7 @@ function showRefs() {
 
 /// Writes about a message in the big box, which can also send files.
 function replyBelow(m, text = '') {
-  replyTo.set(m.id, begin(m.body || 'files'))
+  replyTo.set(m.id, begin(m.body || 'attachments'))
   showRefs()
   if (text) $('body').value = [$('body').value, text].filter(Boolean).join('\n')
   grow()
@@ -178,6 +178,7 @@ function content(m) {
       return !f.kept ? el('span', { className: 'chip file' }, ...parts)
         : el('a', { className: 'chip file', ...isDocument(f) ? { href: `#d${m.id}/${f.id}` } : download(f, mine) }, ...parts)
     })),
+    m.secrets.length > 0 && div('chips', ...m.secrets.map((s, i) => el('span', { className: 'chip file' }, el('b', {}, s.name || `Secret ${i + 1}`), s.name && el('span', {}, 'secret')))),
   ]
 }
 
@@ -207,7 +208,7 @@ let answering = new Set() // on their way to the hub
 const draft = id => { if (!drafts.has(id)) drafts.set(id, { text: '', chosen: new Set() }); return drafts.get(id) }
 
 /// What a card refers to, because nobody remembers what "yes, that works" is about.
-const about = m => m.about.map(a => link('#m' + a.id, `${a.mine ? 'You' : 'Before'}: ${begin(a.text, 140) || 'files'}`)).map(a => { a.className = 'about'; return a })
+const about = m => m.about.map(a => link('#m' + a.id, `${a.mine ? 'You' : 'Before'}: ${begin(a.text, 140) || 'attachments'}`)).map(a => { a.className = 'about'; return a })
 
 const when = t => day(t) === 'Today' ? clock(t) : time(t)
 const origin = m => div('meta', el('b', {}, m.from_id ? 'root' : m.via), link('#m' + m.id, '#' + m.id), el('span', { title: time(m.created_at) }, when(m.created_at)))
@@ -249,7 +250,7 @@ function questionCard(m) {
     div('actions',
       button('You decide', () => answer(m, 'You decide.')),
       button('Drop', () => act(async () => { await api(`/messages/${m.id}/done`, {}); drafts.delete(m.id) })),
-      button('With files', () => { replyBelow(m, [...d.chosen, d.text].filter(Boolean).join('\n')); drafts.delete(m.id); text.value = ''; refresh(true) }),
+      button('With files or secrets', () => { replyBelow(m, [...d.chosen, d.text].filter(Boolean).join('\n')); drafts.delete(m.id); text.value = ''; refresh(true) }),
       button('Answer', send, 'primary')))
 }
 
@@ -275,7 +276,7 @@ function showHome(open, agents) {
     (mine.length > 0 || root?.running) && div('with-root',
       root?.running ? div('working', el('i'), el('i'), el('i'), el('span', {}, 'root is working')) : el('small', {}, root?.state === 'stopped' ? 'root is stopped' : 'root has not finished'),
       mine.length > 3 && link('#a' + root.id, `and ${mine.length - 3} more`),
-      ...mine.slice(-3).map(m => link('#m' + m.id, `You: ${begin(m.body, 140) || 'files'}${m.about.length ? ` (about: ${begin(m.about[0].text)})` : ''}`))),
+      ...mine.slice(-3).map(m => link('#m' + m.id, `You: ${begin(m.body, 140) || 'attachments'}${m.about.length ? ` (about: ${begin(m.about[0].text)})` : ''}`))),
   ]
 }
 
@@ -323,11 +324,12 @@ $('composer').onsubmit = e => {
     if (uploads.some(u => !u.id)) toast('The message is sent when the files are uploaded', { seconds: 0 })
     await Promise.all(uploads.map(u => u.done))
     const body = $('body').value
-    if (!body.trim() && !pictures.length && !uploads.length) return
-    await api('/messages', { body, refs: [...replyTo.keys()], images: pictures.map(p => p.slice(p.indexOf(',') + 1)), files: uploads.map(({ id, name, folder }) => ({ id, name, folder })) })
+    if (!body.trim() && !pictures.length && !uploads.length && !secrets.length) return
+    await api('/messages', { body, refs: [...replyTo.keys()], images: pictures.map(p => p.slice(p.indexOf(',') + 1)), files: uploads.map(({ id, name, folder }) => ({ id, name, folder })), secrets })
     toast('')
     pictures = []
     uploads = []
+    secrets = []
     showPictures()
     for (const id of replyTo.keys()) drafts.delete(id)
     $('body').value = ''
@@ -351,14 +353,30 @@ $('body').onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) 
 let pictures = []
 // Files and folders to send. They are uploaded at once, so that sending is quick.
 let uploads = []
+// Passwords and tokens to send. Only their values, because the agent names them.
+let secrets = []
 const maxUpload = 500 * 2 ** 20
 
 function showPictures() {
   $('pictures').replaceChildren(...pictures.map((src, i) => div('picture', el('img', { src, alt: 'Image to send' }),
     el('button', { type: 'button', ariaLabel: 'Remove image', onclick: () => { pictures.splice(i, 1); showPictures() } }, '✕'))),
   ...uploads.map(u => el('span', { className: 'chip file' }, el('b', {}, u.name + (u.folder ? '/' : '')), el('span', {}, u.id ? size(u.size) : `${Math.floor(u.share * 100)} %`),
-    button('✕', () => { uploads = uploads.filter(x => x !== u); u.request.abort(); showPictures() }))))
+    button('✕', () => { uploads = uploads.filter(x => x !== u); u.request.abort(); showPictures() }))),
+  ...secrets.map((_, i) => el('span', { className: 'chip file' }, el('b', {}, `Secret ${i + 1}`), button('✕', () => { secrets.splice(i, 1); showPictures() }))))
 }
+
+function addSecret() {
+  if (secrets.length >= 10) return toast('A message can have up to 10 secrets', { bad: true })
+  const value = el('textarea', { rows: 3, required: true, autofocus: true, autocomplete: 'off', spellcheck: false, ariaLabel: 'Secret', oninput: () => { short.hidden = !value.value.trim() || value.value.trim().length >= 8 } })
+  const short = el('p', { className: 'warn', hidden: true }, 'With fewer than 8 characters, it cannot be hidden from the agent and the model provider.')
+  openForm('Add secret', 'Attached to your message. The agent can use it but does not see it, and gives it a name itself.', [value, short], () => {
+    if (!value.value.trim()) throw new Error('The secret is empty')
+    secrets.push(value.value)
+    showPictures()
+    $('body').focus()
+  }, 'Add')
+}
+$('secret').onclick = addSecret
 
 function upload(name, blob, folder) {
   if (uploads.length >= 10) return toast('A message can have up to 10 files', { bad: true })
@@ -653,7 +671,7 @@ const changeLimit = (a, name, title, hint, old) => {
 }
 
 // A form in a dialog, because the page behind it is redrawn all the time. `save` can fail.
-function openForm(title, hint, fields, save) {
+function openForm(title, hint, fields, save, done = 'Save') {
   const error = el('p', { className: 'warn' })
   const dialog = el('dialog', {}, el('form', { onsubmit: async e => {
     e.preventDefault()
@@ -664,7 +682,7 @@ function openForm(title, hint, fields, save) {
     } catch (e) { error.textContent = e.message }
   } },
     el('h1', {}, title), hint && el('p', { className: 'dim' }, hint), ...fields, error,
-    el('div', { className: 'row' }, button('Cancel', () => dialog.close(), 'quiet'), el('button', { className: 'primary' }, 'Save'))))
+    el('div', { className: 'row' }, button('Cancel', () => dialog.close(), 'quiet'), el('button', { className: 'primary' }, done))))
   dialog.onclose = () => dialog.remove()
   document.body.append(dialog)
   dialog.showModal()
@@ -677,19 +695,6 @@ function select(options, value) {
   e.value = value
   return e
 }
-
-async function addSecret(id) {
-  const agents = new Map((await api('/agents')).map(a => [a.id, a]))
-  const path = a => a.parent_id === null ? a.name : path(agents.get(a.parent_id)) + '/' + a.name
-  const options = [...agents.values()].map(a => [a.id, path(a)]).sort(([, a], [, b]) => a < b ? -1 : 1)
-  const agent = select(options, id ?? options[0][0]) // root is always the first
-  const name = input({ placeholder: 'GITHUB_TOKEN', required: true, autofocus: true })
-  const value = el('textarea', { rows: 5, required: true, autocomplete: 'off', spellcheck: false })
-  openForm('New secret', `Stored in the agent's folder ~/secrets. The agent is told the name, and can use the value but does not see it.`,
-    [field('Agent', agent), field('Name', name), field('Value', value)],
-    () => api(`/agents/${agent.value}/secrets`, { name: name.value.trim(), value: value.value }))
-}
-$('secret').onclick = () => act(() => addSecret())
 
 // --- models ---
 
@@ -852,10 +857,7 @@ async function showAgent(id, agents) {
       d.memory?.trim() ? div('excerpt', markdown(d.memory.slice(0, 5000))) : el('p', { className: 'dim' }, 'It has not written down anything yet.'),
       memory?.size > d.memory_shown && el('p', { className: 'warn' }, `MEMORY.md has ${size(memory.size)}, but the agent only sees the first ${size(d.memory_shown)}.`),
       notes.length > 0 && table(['Note', 'Size', 'Changed'], notes.map(n => el('tr', {}, cell(link(fileLink(id, n.path), n.path.slice(6))), cell(size(n.size)), cell(time(n.changed_at)))))),
-    alive && section('Secrets', button('Add secret', () => act(() => addSecret(id)), 'quiet'),
-      d.secrets.length ? div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s, button('✕', () => {
-        if (confirm(`Delete ${s}?`)) act(() => api(`/agents/${id}/secrets`, { name: s }))
-      })))) : el('p', { className: 'dim' }, 'None. The agent can use secrets but never sees them.')),
+    alive && d.secrets.length > 0 && section('Secrets', null, div('chips', ...d.secrets.map(s => el('span', { className: 'chip' }, s)))),
     d.tasks.length > 0 && section('Running commands', null, table(['Task', 'Since', 'Command'], d.tasks.map(t => el('tr', {}, cell(t.id), cell(clock(t.started_at)), cell(el('code', {}, t.command.slice(0, 200))))))),
     d.inboxes.length > 0 && section('Inboxes', null, table(['Name', 'For'], d.inboxes.map(i => el('tr', {}, cell(el('b', {}, i.name)), cell(i.description))))),
     d.voice_lines.length > 0 && section('Voice lines', null, table(['Name', 'Callers', 'Voice', 'Updates'], d.voice_lines.map(l => el('tr', {}, cell(el('b', {}, l.name)), cell(l.callers), cell(l.voice || 'default'), cell(l.update_minutes ? `every ${l.update_minutes} min` : 'when needed'))))),

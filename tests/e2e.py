@@ -254,26 +254,35 @@ def main():
 
     # Secrets are used without being seen
     value = "s3cr3t-value-0123456789"
-    ids = {n: agents()[n]["id"] for n in ("root", "worker", "evil")}
-    human(script([["share_secret", {"name": "NOPE", "child": "worker"}]], [["wait", {"timeout": 60}]], [["share_secret", {"name": "TOKEN", "child": "worker"}]],
-                 [bash("cat secrets/TOKEN; echo; stat -c %a secrets/TOKEN; wc -c <secrets/TOKEN; cat children/worker/home/secrets/TOKEN; cat secrets/TOKEN | tr 0-9 a-j; echo; cat secrets/TOKEN >&2; sleep 6; cat secrets/TOKEN"), ["wait", {}]],
-                 [bash("cat secrets/TOKEN >MEMORY.md")], [FINISH], FULL))
+    send = lambda to, *names: ["post_message", {"to": to, "body": "a secret", "secrets": list(names)}]
+    pem = "-----BEGIN KEY-----\n" + "k3y" * 12 + "\n-----END KEY-----"
+    use = script([bash("mv secrets/new-*-1 secrets/TOKEN; stat -c %a secrets/new-*-2; tail -n 1 secrets/new-*-2; rm secrets/new-*-2; ls secrets"), send("worker", "NOPE"), send("parent", "TOKEN")],
+                 [send("worker", "TOKEN"), bash("mv secrets/new-* secrets/PASSED", agent="worker")],
+                 [bash("cat secrets/TOKEN; echo; stat -c %a secrets/TOKEN; wc -c <secrets/TOKEN; cat children/worker/home/secrets/PASSED; cat secrets/TOKEN | tr 0-9 a-j; echo; cat secrets/TOKEN >&2; sleep 6; cat secrets/TOKEN"), ["wait", {}]],
+                 [bash("cat secrets/TOKEN >MEMORY.md")], [FINISH], FULL)
+    status, sent, _ = http(HUB + "/api/messages", {"body": use, "secrets": [value + "\n", pem]})
+    check("the human sends secrets", status == 200)
+    shown = http(f"{HUB}/api/messages/{sent['id']}")[1]["secrets"]
+    check("without naming them", [(s["file"][-2:], s["name"]) for s in shown] == [("-1", ""), ("-2", "")], shown)
+    wait("the agent is told where they are", lambda: all(f"[secret {n}: ~/secrets/{s['file']}]" in seen() for n, s in enumerate(shown, 1)))
+    wait("it names and deletes them", lambda: "600\n-----END KEY-----\nTOKEN\n" in outputs("root") + "\n")
+    check("empty and too many secrets are refused", [http(HUB + "/api/messages", {"body": "x", "secrets": s})[0] for s in ([" \n"], ["x" * 9] * 11)] == [400, 400])
     wait("a secret that is not there", lambda: "there is no file ~/secrets/NOPE" in outputs("root"))
-    check("the human stores a secret", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "TOKEN", "value": value + "\n"})[0] == 200)
-    check("bad names are refused", http(f"{HUB}/api/agents/{ids['root']}/secrets", {"name": "../x", "value": value})[0] == 400)
-    wait("the agent is told", lambda: any("~/secrets/TOKEN" in m["body"] for m in details("root")["messages"] if m["via"] == "hub"))
+    wait("the human gets no secrets", lambda: "secrets cannot be sent to the human" in outputs("root"))
     wait("commands can use it", lambda: "sdcrdt-value-abcdefghij" in outputs("root"))
     wait("but the output hides it", lambda: f"[secret TOKEN]\n600\n{len(value)}\n[secret TOKEN]" in outputs("root"))
     wait("also when a task ends", lambda: any(b.count("[secret TOKEN]") >= 3 for b in results_of()))
-    wait("the child has it", lambda: details("worker")["secrets"] == ["TOKEN"])
+    wait("the child has it under its own name", lambda: details("worker")["secrets"] == ["PASSED"] and details("root")["secrets"] == ["TOKEN"])
+    check("and was told what it is", any(x["name"] == "TOKEN" for m in details("worker")["messages"] for x in m["secrets"]))
     wait("root is done", lambda: not agents()["root"]["running"])
     human("what do you remember?")
     wait("a secret in the memory is hidden too", lambda: '~/MEMORY.md\\">\\n[secret TOKEN]' in seen())
     sh("docker", "exec", box("evil"), "sh", "-c", f"rm -rf ~/secrets; ln -s {DATA} ~/secrets")
     check("a symlink reveals nothing", details("evil")["secrets"] == [])
     check("the value is nowhere else", value not in seen() and not sh("grep", "-rl", "--include=*.db*", "--include=*.txt", value, DATA, check=False))
-    http(f"{HUB}/api/agents/{ids['worker']}/secrets", {"name": "TOKEN"})
-    wait("a secret can be deleted", lambda: details("worker")["secrets"] == [])
+    human(script([["post_message", {"to": "worker", "body": script([send("parent", "PASSED"), bash("rm secrets/PASSED")], [FINISH])}]], [FINISH]))
+    wait("a child can send secrets too", lambda: len(details("root")["secrets"]) == 2 and details("worker")["secrets"] == [])
+    check("they replace nothing", "TOKEN" in details("root")["secrets"])
 
     # Models
     def models(): return http(HUB + "/api/models")[1]

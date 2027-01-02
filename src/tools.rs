@@ -3,7 +3,7 @@
 use crate::{
     Hub,
     db::{Agent, From, Inbox, Question},
-    docker, files, images, models, voice,
+    docker, files, images, models, secrets, voice,
 };
 use anthropic::types::beta::messages::{BetaTool, BetaToolInputSchema};
 use anyhow::{Context, Result, bail, ensure};
@@ -78,13 +78,6 @@ pub fn definitions() -> Vec<BetaTool> {
             json!({"name": {"type": "string"}}),
             vec!["name"],
         ),
-        (
-            "share_secret",
-            "Copy a file from your ~/secrets to the ~/secrets of a child, replacing one with the same name. You don't see \
-             the value. The child is not told, so post it a message.",
-            json!({"name": {"type": "string", "description": "The file's name."}, "child": {"type": "string"}}),
-            vec!["name", "child"],
-        ),
         ("list_agents", "Show all your descendants with their state, open messages, spending and disk usage.", json!({}), vec![]),
         (
             "post_message",
@@ -97,6 +90,7 @@ pub fn definitions() -> Vec<BetaTool> {
                 "refs": {"type": "array", "items": {"type": "integer"}, "description": "Numbers of related messages."},
                 "images": {"type": "array", "items": {"type": "string"}, "description": "Paths of image files in your container, up to 5, which the recipient sees. Not for inboxes and calls."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": format!("Paths of other files or whole folders in your container, up to {} with {} MB each. The recipient gets copies. Not for inboxes and calls.", files::MAX_ATTACHED, files::MAX_SIZE >> 20)},
+                "secrets": {"type": "array", "items": {"type": "string"}, "description": "Names of files in your ~/secrets, up to 10. The recipient gets copies in its ~/secrets, and nobody sees the values. Only for your parent and your children, not for the human."},
                 "question": {
                     "type": "object",
                     "description": "Only from root to the human: this is a question, which waits until it is answered. One message for each question. Leave it out for everything that needs no answer.",
@@ -191,12 +185,6 @@ struct Name {
 }
 
 #[derive(Deserialize)]
-struct ShareSecret {
-    name: String,
-    child: String,
-}
-
-#[derive(Deserialize)]
 struct Wait {
     timeout: Option<u64>,
 }
@@ -229,6 +217,8 @@ struct Post {
     images: Vec<String>,
     #[serde(default)]
     files: Vec<String>,
+    #[serde(default)]
+    secrets: Vec<String>,
     #[serde(default)]
     silent: bool,
     question: Option<Question>,
@@ -319,11 +309,6 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             hub.destroy(&db.child(me.id, &i.name)?).await?;
             Ok("Destroyed.".into())
         }
-        "share_secret" => {
-            let i: ShareSecret = parse(input)?;
-            crate::secrets::share(hub, me, &i.name, &db.child(me.id, &i.child)?).await?;
-            Ok(format!("{:?} now has ~/secrets/{}.", i.child, i.name))
-        }
         "list_agents" => {
             let list = overview(hub, me.id)?;
             Ok(if list.is_empty() { "You have no children.".into() } else { list })
@@ -337,11 +322,11 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
                 ensure!(q.options.iter().all(|o| !o.trim().is_empty() && o.chars().count() <= 200), "every option needs 1 to 200 characters");
             }
             if i.to.starts_with("http://") || i.to.starts_with("https://") {
-                ensure!(i.images.is_empty() && i.files.is_empty(), "images and files can only be sent to your parent and your children");
+                ensure!(i.images.is_empty() && i.files.is_empty() && i.secrets.is_empty(), "images, files and secrets can only be sent to your parent and your children");
                 return post_to_url(hub, me, &i).await;
             }
             if let Some(call) = i.to.strip_prefix("call:") {
-                ensure!(i.images.is_empty() && i.files.is_empty(), "images and files cannot be sent to a call");
+                ensure!(i.images.is_empty() && i.files.is_empty() && i.secrets.is_empty(), "images, files and secrets cannot be sent to a call");
                 let call = call.parse().with_context(|| format!("there is no {:?}", i.to))?;
                 voice::answer(hub, me.id, call, &i.body, &i.refs, i.silent)?;
                 let id = db.post_outside(me.id, &i.to, &i.body, &i.refs)?;
@@ -353,6 +338,8 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             };
             ensure!(i.images.len() <= images::MAX_ATTACHED, "a message can have up to {} images", images::MAX_ATTACHED);
             ensure!(i.files.len() <= files::MAX_ATTACHED, "a message can have up to {} files", files::MAX_ATTACHED);
+            ensure!(i.secrets.is_empty() || to.is_some(), "secrets cannot be sent to the human");
+            let values = secrets::take(hub, me, &i.secrets)?;
             let mut files = vec![];
             for path in &i.files {
                 files.push(files::take(hub, me, path, to.is_none()).await.with_context(|| path.clone())?);
@@ -363,7 +350,11 @@ pub async fn run(hub: &Arc<Hub>, me: &Agent, tool: &str, input: Value) -> Result
             }
             let images = images::store(hub, to, pictures).await?;
             files::deliver(hub, to, &files).await?;
-            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images, &files, i.question.as_ref())?;
+            let secrets = match to {
+                Some(to) => secrets::deliver(hub, &db.agent(to)?, &values).await?,
+                None => vec![],
+            };
+            let id = hub.post_with(From::Agent(me.id), to, &i.body, &i.refs, &images, &files, &secrets, i.question.as_ref())?;
             Ok(format!("Posted as #{id}."))
         }
         "finish_messages" => {

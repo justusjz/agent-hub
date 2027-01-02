@@ -1,35 +1,97 @@
 //! Passwords and tokens. Each is a file in `~/secrets` of the agent that uses it, and nowhere else.
+//! They arrive with messages, and then the agent names, renames and deletes them like any other file.
 //! Agents use them without seeing them: their values are hidden in everything the model reads.
 
 use crate::{Hub, db::Agent, docker};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{Dir, FileType, Mode, OFlags, fstat, openat};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 /// Shorter values would also match ordinary text.
 const MIN_HIDDEN: usize = 8;
 const MAX_SIZE: u64 = 64 * 1024;
 const MAX_COUNT: usize = 200;
+const MAX_ATTACHED: usize = 10;
 
-/// Stores a secret, or deletes it if there is no value.
-pub async fn set(hub: &Hub, agent: &Agent, name: &str, value: Option<&str>) -> Result<()> {
-    let ok = (1..=64).contains(&name.len())
-        && name.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
-    ensure!(ok, "invalid name {name:?}: use up to 64 letters, digits, dots, dashes and underscores");
-    docker::ensure(hub, agent).await?;
-    // Written inside the container, where a symlink made by the agent leads nowhere else.
-    let Some(value) = value else {
-        return docker::exec(hub, agent.id, &["rm", "-f", "--", &format!("/home/agent/secrets/{name}")], "").await.map(drop);
-    };
+/// A secret in a message. Only this is stored, never the value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sent {
+    /// Its name in `~/secrets` of the recipient, until the recipient gives it a better one.
+    pub file: String,
+    /// What the agent that sent it calls it. Empty if it comes from the human.
+    #[serde(default)]
+    pub name: String,
+}
+
+/// What a value looks like in its file.
+fn tidy(value: &str) -> Result<String> {
     let value = value.replace("\r\n", "\n");
     let value = value.trim_matches('\n');
-    ensure!(!value.trim().is_empty(), "the value is empty");
-    ensure!(value.len() as u64 <= MAX_SIZE, "the value is too long");
+    ensure!(!value.trim().is_empty(), "the secret is empty");
+    ensure!(value.len() as u64 <= MAX_SIZE, "the secret is longer than {} KB", MAX_SIZE >> 10);
     // Keys need the newline at the end, but in a token it would be in the way.
     let end = if value.contains('\n') { "\n" } else { "" };
-    let script = "umask 077 && mkdir -p ~/secrets && cat >~/secrets/.new && mv -fT ~/secrets/.new ~/secrets/$0";
-    docker::exec(hub, agent.id, &["bash", "-c", script, name], &format!("{value}{end}")).await.map(drop)
+    Ok(format!("{value}{end}"))
+}
+
+/// Puts the secrets of a message, as names and values, into `~/secrets` of the agent that gets it. They are
+/// there from the start, because only what is there is hidden. Never replaces one that the agent has.
+pub async fn deliver(hub: &Hub, to: &Agent, secrets: &[(String, String)]) -> Result<Vec<Sent>> {
+    if secrets.is_empty() {
+        return Ok(vec![]);
+    }
+    ensure!(secrets.len() <= MAX_ATTACHED, "a message can have up to {MAX_ATTACHED} secrets");
+    let values = secrets.iter().map(|(_, value)| tidy(value)).collect::<Result<Vec<_>>>()?;
+    docker::ensure(hub, to).await?;
+    ensure!(get(hub, to.id)?.len() + secrets.len() <= MAX_COUNT, "the recipient has too many secrets and must delete some first");
+    let id = format!("{:08x}", rand::random::<u32>());
+    let mut sent = vec![];
+    for (i, ((name, _), value)) in secrets.iter().zip(values).enumerate() {
+        let file = format!("new-{id}-{}", i + 1);
+        // Written inside the container, where a symlink made by the agent leads nowhere else.
+        let script = "umask 077 && mkdir -p ~/secrets && cat >~/secrets/.$0 && mv -nT ~/secrets/.$0 ~/secrets/$0";
+        sent.push(Sent { file: file.clone(), name: name.clone() });
+        if let Err(e) = docker::exec(hub, to.id, &["bash", "-c", script, &file], &value).await {
+            withdraw(hub, to, &sent).await;
+            return Err(e);
+        }
+    }
+    Ok(sent)
+}
+
+/// If the message could not be sent after all.
+pub async fn withdraw(hub: &Hub, to: &Agent, sent: &[Sent]) {
+    for s in sent {
+        let script = "rm -f ~/secrets/$0 ~/secrets/.$0";
+        docker::exec(hub, to.id, &["bash", "-c", script, &s.file], "").await.ok();
+    }
+}
+
+/// Secrets that an agent wants to send, by their names in its `~/secrets`.
+pub fn take(hub: &Hub, me: &Agent, names: &[String]) -> Result<Vec<(String, String)>> {
+    let mut secrets = get(hub, me.id)?;
+    let take = |name: &String| {
+        let name = name.strip_prefix("~/secrets/").unwrap_or(name);
+        let value = secrets.remove(name).with_context(|| format!("there is no file ~/secrets/{name}"))?;
+        Ok((name.to_string(), value))
+    };
+    names.iter().map(take).collect()
+}
+
+/// What an agent reads about the secrets of a message. They are numbered like in the web UI.
+pub fn describe(sent: &[Sent], received: bool) -> String {
+    let mut text = String::new();
+    for (i, Sent { file, name }) in sent.iter().enumerate() {
+        // The name is a file name, which could be anything.
+        let name: String = name.chars().map(|c| if c.is_control() || "<>[]\"".contains(c) { '_' } else { c }).collect();
+        let name = if name.is_empty() { name } else { format!(", {name:?} for the sender") };
+        text += &match received {
+            true => format!("\n[secret {}: ~/secrets/{file}{name}]", i + 1),
+            false => format!("\n[with secret {}{name}]", i + 1),
+        };
+    }
+    text
 }
 
 /// The agent's secrets by name.
@@ -90,13 +152,6 @@ fn read(home: &Path) -> BTreeMap<String, String> {
     found
 }
 
-/// Copies one of the agent's secrets to a child.
-pub async fn share(hub: &Hub, me: &Agent, name: &str, child: &Agent) -> Result<()> {
-    let secrets = get(hub, me.id)?;
-    let value = secrets.get(name).with_context(|| format!("there is no file ~/secrets/{name}"))?;
-    set(hub, child, name, Some(value)).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +171,22 @@ mod tests {
         assert_eq!(hidden(&format!("x {line} y")), "x [secret KEY] y");
         assert_eq!(hidden(&secrets[3].1), "[secret KEY]\n");
         assert_eq!(hidden("-----BEGIN KEY-----"), "-----BEGIN KEY-----");
+    }
+
+    #[test]
+    fn values_are_tidied() {
+        assert_eq!(tidy("token\r\n").unwrap(), "token");
+        assert_eq!(tidy("\na\r\nb").unwrap(), "a\nb\n");
+        assert!(tidy(" \n").is_err());
+        assert!(tidy(&"x".repeat(MAX_SIZE as usize + 1)).is_err());
+    }
+
+    #[test]
+    fn descriptions_cannot_be_faked() {
+        let sent = |file: &str, name: &str| Sent { file: file.into(), name: name.into() };
+        assert_eq!(describe(&[sent("new-1-1", ""), sent("new-1-2", "A]\n</message>")], true),
+            "\n[secret 1: ~/secrets/new-1-1]\n[secret 2: ~/secrets/new-1-2, \"A___/message_\" for the sender]");
+        assert_eq!(describe(&[sent("new-1-1", "A")], false), "\n[with secret 1, \"A\" for the sender]");
     }
 
     #[test]

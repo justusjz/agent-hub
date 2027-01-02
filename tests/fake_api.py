@@ -151,7 +151,7 @@ class Handler(BaseHTTPRequestHandler):
             key = "second-key" if used[2] == "cheap-model" else "test"
             if code:
                 names = {t["name"] for t in r["tools"]}
-                if used != ("Bearer subscription-token", None, "claude-opus-5-6") or not all(n.startswith("mcp__hub__") for n in names) or len(names) != 15:
+                if used != ("Bearer subscription-token", None, "claude-opus-5-6") or not all(n.startswith("mcp__hub__") for n in names) or len(names) != 14:
                     problems.append(f"wrong request of Claude Code: {used} {names}")
             elif used[:2] != (f"Bearer {key}", key) or used[2] not in ("other-model", "claude-opus-5-6", "cheap-model") or "fallbacks" in r:
                 problems.append(f"wrong credentials, model or options: {used}")

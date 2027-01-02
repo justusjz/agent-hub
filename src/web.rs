@@ -59,7 +59,6 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/agents/{id}/stop", post(stop))
         .route("/agents/{id}/start", post(start))
         .route("/agents/{id}/limits", post(limits))
-        .route("/agents/{id}/secrets", post(secret))
         .route("/agents/{id}/file", get(note))
         .route("/agents/{id}/model", post(agent_model))
         .route("/models", get(model_list).post(save_model))
@@ -189,6 +188,9 @@ struct NewMessage {
     /// From `upload`.
     #[serde(default)]
     files: Vec<files::Shared>,
+    /// The values.
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 /// One file, or a folder as a tar file, for a message that is sent later.
@@ -212,15 +214,20 @@ async fn download(State(hub): S, Path((id, _)): Path<(String, String)>) -> Resul
 }
 
 async fn post_message(State(hub): S, Json(m): Json<NewMessage>) -> Reply {
-    if m.body.trim().is_empty() && m.images.is_empty() && m.files.is_empty() {
+    if m.body.trim().is_empty() && m.images.is_empty() && m.files.is_empty() && m.secrets.is_empty() {
         return Err(Error(StatusCode::BAD_REQUEST, "the message is empty".into()));
     }
     let root = hub.db.root()?.ok_or_else(|| anyhow::anyhow!("no root agent"))?;
     let pictures = m.images.iter().map(|i| BASE64_STANDARD.decode(i)).collect::<Result<_, _>>()?;
     let images = images::store(&hub, Some(root.id), pictures).await.map_err(bad)?;
     let files = files::uploaded(&hub, m.files).await.map_err(bad)?;
-    files::deliver(&hub, Some(root.id), &files).await?;
-    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images, &files, None)?;
+    let values: Vec<_> = m.secrets.into_iter().map(|value| (String::new(), value)).collect();
+    let secrets = secrets::deliver(&hub, &root, &values).await.map_err(bad)?;
+    if let Err(e) = files::deliver(&hub, Some(root.id), &files).await {
+        secrets::withdraw(&hub, &root, &secrets).await;
+        return Err(e.into());
+    }
+    let id = hub.post_with(From::Human, Some(root.id), &m.body, &m.refs, &images, &files, &secrets, None)?;
     // Answering a message finishes it.
     for r in m.refs {
         hub.db.finish(None, r)?;
@@ -336,22 +343,6 @@ async fn limits(State(hub): S, Path(id): Path<i64>, Json(l): Json<Limits>) -> Re
         hub.db.set_budget(id, budget)?;
         hub.wake.notify_one();
     }
-    Ok(Json(json!({})))
-}
-
-#[derive(Deserialize)]
-struct Secret {
-    name: String,
-    /// Without one, the secret is deleted.
-    value: Option<String>,
-}
-
-async fn secret(State(hub): S, Path(id): Path<i64>, Json(s): Json<Secret>) -> Reply {
-    let agent = hub.db.agent(id)?;
-    let result = secrets::set(&hub, &agent, &s.name, s.value.as_deref()).await;
-    result.map_err(|e| Error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    let what = if s.value.is_some() { "stored a secret for you in" } else { "deleted your secret" };
-    hub.post(From::Hub, Some(id), &format!("The human {what} ~/secrets/{}.", s.name), &[])?;
     Ok(Json(json!({})))
 }
 

@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS messages (
   refs TEXT NOT NULL DEFAULT '[]',
   images TEXT NOT NULL DEFAULT '[]',            -- file names in uploads/
   files TEXT NOT NULL DEFAULT '[]',             -- see files.rs
+  secrets TEXT NOT NULL DEFAULT '[]',           -- where they are, never the values, see secrets.rs
   question TEXT,                                -- NULL: not a question to the human, else see db.rs
   created_at INTEGER NOT NULL,
   delivered_at INTEGER,                         -- shown to the agent, or accepted by ntfy / PARENT_URL

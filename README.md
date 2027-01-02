@@ -32,8 +32,8 @@ only carry requests and information. Messages between parent and child don't nee
 can fake them.
 
 The hub is one program. It runs the model loop, stores messages in SQLite, and controls the
-containers through the Docker socket. Agents have fifteen tools: `bash`, `wait`, `view_image`, `create_agent`, `configure_agent`,
-`destroy_agent`, `share_secret`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
+containers through the Docker socket. Agents have fourteen tools: `bash`, `wait`, `view_image`, `create_agent`, `configure_agent`,
+`destroy_agent`, `list_agents`, `post_message`, `finish_messages`, `search_messages`,
 `create_inbox`, `delete_inbox`, `create_voice_line` and `delete_voice_line`.
 
 ## Install
@@ -131,9 +131,14 @@ agent's budget. It ends after 10 minutes without a word, or when the budget is u
 
 ## Secrets
 
-Never send passwords or tokens in a message, because messages go to the model provider. Press
-*Add secret* next to the message box or on an agent's page, and choose the agent that needs it. It becomes a file in that agent's `~/secrets`, and the agent is
-told its name. The hub replaces the values of all secrets in everything the model reads and in the logs.
+Never write passwords or tokens into the text of a message, because messages go to the model provider. Press
+*Add secret* next to the message box instead. It is attached to your message like a file, and you don't have to name it: say
+what it is in the message, or nothing if that is clear. It is never stored with the message.
+
+It becomes a file in root's `~/secrets`. Agents name, rename and delete their secrets themselves, and pass them on to their
+children and parents, also with messages. So if another agent needs one, tell root. The page of each agent shows the names.
+The hub replaces the values of all secrets in everything the model reads and in the logs. Values with fewer
+than 8 characters are not hidden, because they would also match ordinary text.
 
 This prevents accidents. It does not stop an agent that was manipulated: it can use the secret, so it can
 also send it somewhere or print it in another form. Give tokens as few permissions as possible.

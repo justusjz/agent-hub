@@ -128,10 +128,10 @@ async fn main() -> Result<()> {
 impl Hub {
     /// The only way to wake an agent.
     fn post(&self, from: From, to: Option<i64>, body: &str, refs: &[i64]) -> Result<i64> {
-        self.post_with(from, to, body, refs, &[], &[], None)
+        self.post_with(from, to, body, refs, &[], &[], &[], None)
     }
 
-    /// With images and files that `images::store` and `files::deliver` prepared for this recipient.
+    /// With images, files and secrets that `images::store`, `files::deliver` and `secrets::deliver` prepared for this recipient.
     #[allow(clippy::too_many_arguments)]
     fn post_with(
         &self,
@@ -141,6 +141,7 @@ impl Hub {
         refs: &[i64],
         images: &[String],
         files: &[files::Shared],
+        secrets: &[secrets::Sent],
         question: Option<&Question>,
     ) -> Result<i64> {
         // Its parent (or the human) can start a stopped agent, an inbox cannot.
@@ -152,7 +153,7 @@ impl Hub {
         if to.is_none() {
             voice::announce(self, &from, &db::with_options(body, question), images.len() + files.len());
         }
-        let id = self.db.post(from, to, body, refs, images, files, question)?;
+        let id = self.db.post(from, to, body, refs, images, files, secrets, question)?;
         match to {
             Some(to) => {
                 if from_above {
@@ -480,6 +481,7 @@ impl Hub {
         for f in &m.files {
             body += &format!("\n{}", files::describe(f, m.to_id == Some(me.id)));
         }
+        body += &secrets::describe(&m.secrets, m.to_id == Some(me.id));
         Ok(format!(
             "<message id=\"#{}\" from=\"{from}\"{to}{refs} at=\"{}\">\n{body}\n</message>",
             m.id,
