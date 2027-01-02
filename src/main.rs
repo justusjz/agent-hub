@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
     tokio::spawn(voice::end_old(hub.clone(), hub.db.open_voice_calls()?));
     tokio::spawn(hub.clone().schedule());
     tokio::spawn(hub.clone().send_outbox());
-    tokio::spawn(hub.clone().copy_database());
+    tokio::spawn(hub.clone().hourly());
     tokio::spawn(disk::watch(hub.clone()));
 
     let listener = tokio::net::TcpListener::bind(&hub.cfg.listen).await?;
@@ -374,8 +374,11 @@ impl Hub {
     }
 
     /// Keeps a copy of the database that backups can read at any time.
-    async fn copy_database(self: Arc<Self>) {
+    async fn hourly(self: Arc<Self>) {
         loop {
+            if let Err(e) = claude::check_tokens(&self) {
+                eprintln!("checking tokens: {e:#}");
+            }
             if let Err(e) = self.db.copy_to(&self.cfg.data_dir.join("backup.db")) {
                 eprintln!("copying the database: {e:#}");
             }

@@ -27,6 +27,9 @@ pub struct Provider {
     #[serde(skip_serializing, default)]
     pub key: String,
     pub enabled: bool,
+    /// When the key was entered.
+    #[serde(skip_deserializing)]
+    pub key_at: Option<i64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,6 +85,7 @@ impl Provider {
     pub fn check(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "the provider needs a name");
         ensure!(self.url.is_empty() || self.is_claude_code() || self.url.starts_with("http"), "the URL must start with https:// or http://");
+        ensure!(!self.is_claude_code() || !self.key.starts_with("sk-ant-api"), "this is an API key. Claude Code needs the token from `claude setup-token`");
         Ok(())
     }
 
@@ -194,7 +198,7 @@ pub async fn test(hub: &Hub, id: i64) -> Result<String> {
     let first = vec![images::red()?.into(), BetaContentBlockParam::text(text)];
     let call = async {
         if provider.is_claude_code() {
-            return claude::test(hub, &model, first).await;
+            return claude::test(hub, (&model, &provider), first).await;
         }
         let params = model.request(&provider, BetaMessageParam::user(first))?;
         let reply = provider.client()?.beta().messages().create(&params).await?;

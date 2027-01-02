@@ -79,14 +79,16 @@ retention in your Anthropic organization.
 Models can also run in [Claude Code](https://code.claude.com/docs/en/overview), which uses the limits of your Claude
 subscription instead of an API key:
 
-1. On your computer, run `claude setup-token`. Put the token into `.env` as `CLAUDE_CODE_OAUTH_TOKEN`, and run `docker compose up -d`.
-2. On the page *Models*, add a provider of the kind *Claude Code with your subscription*, and a model to it. Press *Test*.
+1. On your computer, run `claude setup-token`, which shows you a token.
+2. On the page *Models*, add a provider of the kind *Claude Code with your subscription* with this token, and a model to it. Press *Test*.
 3. Give the model to one agent on its page, or make it the default.
 
 Claude Code only replaces the model loop. It runs in the hub's container without any of its own tools, and uses those of the hub, so memory,
-messages, budgets, secrets and logs work as always. Agents never get near the token, and it is not in `hub.db` or the backup. An agent can change between Claude Code
+messages, budgets, secrets and logs work as always. Agents never get near the token, which is stored in `hub.db` like API keys. An agent can change between Claude Code
 and an API at any time and keeps its conversation.
 
+- The token is valid for a year. It does not tell when it expires, so the hub counts from the day you entered it, shows the date on the
+  page *Models*, and tells you two weeks before. To replace it, press *Change* there.
 - The limits are shared with everything else you do with the subscription. When they are used up, agents that use it retry every 5 minutes
   until they reset, and you are told once. If usage beyond the limits is turned on for your plan, it is billed.
 - Budgets still count list prices. You don't pay them, but they stop an agent that runs wild.

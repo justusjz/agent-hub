@@ -8,7 +8,7 @@
 use crate::{
     Defer, Hub,
     agent::{self, Next, Outcome},
-    db::Agent,
+    db::{self, Agent},
     docker, images,
     log::{self, Log},
     memory::Context,
@@ -47,6 +47,10 @@ pub const URL: &str = "claude-code";
 
 /// What Claude Code puts before the names of our tools.
 const PREFIX: &str = "mcp__hub__";
+
+/// How long a token from `claude setup-token` is valid. The token itself does not tell.
+pub const TOKEN_SECONDS: i64 = 365 * 86400;
+const WARN_SECONDS: i64 = 14 * 86400;
 
 /// Longer than an agent can `wait`.
 const TOOL_TIMEOUT_MS: &str = "4000000";
@@ -198,8 +202,8 @@ struct Program {
 }
 
 impl Program {
-    fn start(hub: &Hub, model: &Model, dir: &Path, token: &str, session: [&str; 2]) -> Result<Self> {
-        let login = hub.cfg.claude_token.as_ref().context("CLAUDE_CODE_OAUTH_TOKEN is not set. Run `claude setup-token` and put the token into .env")?;
+    fn start(hub: &Hub, (model, provider): (&Model, &Provider), dir: &Path, token: &str, session: [&str; 2]) -> Result<Self> {
+        ensure!(!provider.key.is_empty(), "the token is missing. Run `claude setup-token` on your computer, and enter it on the page Models");
         std::fs::create_dir_all(dir)?;
         let url = format!("http://127.0.0.1:{}/mcp", hub.claude.port.get().context("the tools are not ready")?);
         let servers = json!({"mcpServers": {"hub": {"type": "http", "url": url, "headers": {"authorization": format!("Bearer {token}")}}}});
@@ -227,7 +231,7 @@ impl Program {
         if let Some(url) = &hub.cfg.claude_api {
             command.env("ANTHROPIC_BASE_URL", url);
         }
-        command.env("NO_PROXY", "127.0.0.1").env("HOME", dir).env("CLAUDE_CONFIG_DIR", dir).env("CLAUDE_CODE_OAUTH_TOKEN", login).envs([
+        command.env("NO_PROXY", "127.0.0.1").env("HOME", dir).env("CLAUDE_CONFIG_DIR", dir).env("CLAUDE_CODE_OAUTH_TOKEN", &provider.key).envs([
             // The hub decides when a context ends, and it has its own memory.
             ("DISABLE_AUTO_COMPACT", "1"),
             ("DISABLE_COMPACT", "1"),
@@ -334,8 +338,27 @@ fn failure(event: &Value, limit: &Value) -> Option<(String, bool)> {
     if let Some(at) = limit["resetsAt"].as_i64().filter(|_| limit["status"] == "rejected") {
         text += &format!(" (the limit of the subscription ends {})", crate::time(at));
     }
+    if event["api_error_status"] == 401 {
+        text += "\nThe token may have expired. Run `claude setup-token` on your computer, and enter the new one on the page Models.";
+    }
     let bad_request = matches!(event["api_error_status"].as_i64(), Some(400 | 413 | 422));
     Some((text, event["is_error"] == true && event["subtype"] == "success" && !bad_request))
+}
+
+/// Tells the human in time that a token has to be replaced.
+pub fn check_tokens(hub: &Hub) -> Result<()> {
+    for p in hub.db.providers()?.iter().filter(|p| p.enabled && p.is_claude_code()) {
+        let Some(end) = p.key_at.map(|at| at + TOKEN_SECONDS) else { continue };
+        if end - db::now() < WARN_SECONDS && hub.db.claim_key_notice(p.id)? {
+            let text = format!(
+                "The token of the model provider {} expires around {}. Run `claude setup-token` on your computer, and enter the new one on the page Models.",
+                p.name,
+                crate::time(end)
+            );
+            hub.post(db::From::Hub, None, &text, &[])?;
+        }
+    }
+    Ok(())
 }
 
 // --- a run ---
@@ -373,7 +396,7 @@ pub async fn run(
     let _close = Defer(|| {
         hub.claude.open.lock().unwrap().remove(&token);
     });
-    let mut program = match Program::start(hub, model, &dir, &token, [if carries_on { "--resume" } else { "--session-id" }, &id]) {
+    let mut program = match Program::start(hub, (model, provider), &dir, &token, [if carries_on { "--resume" } else { "--session-id" }, &id]) {
         Ok(program) => program,
         Err(e) => return down(format!("{e:#}")),
     };
@@ -489,7 +512,7 @@ pub async fn run(
 }
 
 /// Lets a model call a tool that does nothing. Returns the input of the call.
-pub async fn test(hub: &Hub, model: &Model, first: Vec<BetaContentBlockParam>) -> Result<Option<Value>> {
+pub async fn test(hub: &Hub, model: (&Model, &Provider), first: Vec<BetaContentBlockParam>) -> Result<Option<Value>> {
     let dir = std::env::temp_dir().join(format!("claude-test-{}", uuid()));
     let _delete = Defer(|| {
         std::fs::remove_dir_all(&dir).ok();

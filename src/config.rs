@@ -9,8 +9,6 @@ pub struct Config {
     pub listen: String,
     pub public_url: String,
     pub password: String,
-    /// From `claude setup-token`, for models that run in Claude Code. Only Claude Code gets it.
-    pub claude_token: Option<String>,
     /// Only for tests.
     pub claude_api: Option<String>,
     pub root_budget: f64,
@@ -98,7 +96,7 @@ pub fn first_model() -> Result<Option<(Provider, Model)>> {
         }
         None => list_price(&name).with_context(|| format!("no known price for {name}: set MODEL_PRICE"))?,
     };
-    let provider = Provider { id: 0, name: host, url, key, enabled: true };
+    let provider = Provider { id: 0, name: host, url, key, enabled: true, key_at: None };
     let model = Model {
         id: 0,
         provider_id: 0,
@@ -134,7 +132,6 @@ impl Config {
             listen: or("LISTEN", "0.0.0.0:8080".into())?,
             public_url: need("PUBLIC_URL")?.trim_end_matches('/').into(),
             password,
-            claude_token: var("CLAUDE_CODE_OAUTH_TOKEN").map(|t| t.trim().into()),
             claude_api: var("CLAUDE_CODE_TEST_API"),
             root_budget: or("ROOT_BUDGET", 20.0)?,
             agent_budget: or("AGENT_BUDGET", 5.0)?,

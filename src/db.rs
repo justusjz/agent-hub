@@ -230,6 +230,9 @@ fn call(r: &Row) -> rusqlite::Result<VoiceCall> {
     })
 }
 
+/// How the message begins that asks an agent to dream, see dream.md.
+pub const DREAM: &str = "Time to dream:";
+
 /// Brings the database of an older version up to date. Inboxes used to be called webhooks.
 fn migrate(db: &Connection) -> Result<()> {
     if db.table_exists(None, "webhooks")? {
@@ -267,6 +270,14 @@ fn migrate(db: &Connection) -> Result<()> {
     }
     if db.table_exists(None, "voice_lines")? && !db.column_exists(None, "voice_lines", "voice")? {
         db.execute_batch("ALTER TABLE voice_lines ADD COLUMN voice TEXT NOT NULL DEFAULT ''")?;
+    }
+    if db.table_exists(None, "runs")? && !db.column_exists(None, "runs", "dream")? {
+        db.execute_batch("ALTER TABLE runs ADD COLUMN dream INTEGER NOT NULL DEFAULT 0")?;
+    }
+    if db.table_exists(None, "providers")? && !db.column_exists(None, "providers", "key_at")? {
+        db.execute_batch(
+            "BEGIN; ALTER TABLE providers ADD COLUMN key_at INTEGER; ALTER TABLE providers ADD COLUMN key_notice INTEGER NOT NULL DEFAULT 0; COMMIT;",
+        )?;
     }
     if db.table_exists(None, "voice")? && !db.column_exists(None, "voice", "video_price")? {
         db.execute_batch("ALTER TABLE voice ADD COLUMN video_price REAL NOT NULL DEFAULT 0.02")?;
@@ -477,8 +488,8 @@ impl Db {
     // --- models ---
 
     pub fn providers(&self) -> Result<Vec<Provider>> {
-        self.query("SELECT id, name, url, key, enabled FROM providers ORDER BY id", [], |r| {
-            Ok(Provider { id: r.get(0)?, name: r.get(1)?, url: r.get(2)?, key: r.get(3)?, enabled: r.get(4)? })
+        self.query("SELECT id, name, url, key, enabled, key_at FROM providers ORDER BY id", [], |r| {
+            Ok(Provider { id: r.get(0)?, name: r.get(1)?, url: r.get(2)?, key: r.get(3)?, enabled: r.get(4)?, key_at: r.get(5)? })
         })
     }
 
@@ -499,10 +510,13 @@ impl Db {
         self.change_models(|db| {
             if p.id == 0 {
                 db.execute(
-                    "INSERT INTO providers (name, url, key, enabled) VALUES (?1, ?2, ?3, ?4)",
-                    params![p.name, p.url, p.key, p.enabled],
+                    "INSERT INTO providers (name, url, key, enabled, key_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![p.name, p.url, p.key, p.enabled, now()],
                 )?;
                 return Ok(db.last_insert_rowid());
+            }
+            if !p.key.is_empty() {
+                db.execute("UPDATE providers SET key_at = ?3, key_notice = 0 WHERE id = ?1 AND key != ?2", params![p.id, p.key, now()])?;
             }
             db.execute(
                 "UPDATE providers SET name = ?2, url = ?3, key = CASE WHEN ?4 = '' THEN key ELSE ?4 END, enabled = ?5 WHERE id = ?1",
@@ -510,6 +524,11 @@ impl Db {
             )?;
             Ok(p.id)
         })
+    }
+
+    /// Returns true if the human was not told yet that this provider's key expires soon.
+    pub fn claim_key_notice(&self, id: i64) -> Result<bool> {
+        Ok(self.exec("UPDATE providers SET key_notice = 1 WHERE id = ?1 AND key_notice = 0", [id])? > 0)
     }
 
     /// Creates it if its id is 0. The first model becomes the default one.
@@ -660,6 +679,9 @@ impl Db {
                 "UPDATE messages SET delivered_at = ?3 WHERE to_id = ?1 AND id <= ?2 AND delivered_at IS NULL",
                 [to, last.id, now()],
             )?;
+        }
+        if messages.iter().any(|m| m.new && m.via.as_deref() == Some("hub") && m.body.starts_with(DREAM)) {
+            self.exec("UPDATE runs SET dream = 1 WHERE agent_id = ?1 AND ended_at IS NULL", [to])?;
         }
         Ok(messages)
     }
@@ -938,7 +960,7 @@ impl Db {
 
     pub fn runs(&self, agent: i64) -> Result<Vec<serde_json::Value>> {
         self.query(
-            "SELECT r.id, started_at, ended_at, outcome, count(c.id), coalesce(sum(cost), 0.0)
+            "SELECT r.id, started_at, ended_at, outcome, count(c.id), coalesce(sum(cost), 0.0), dream
              FROM runs r LEFT JOIN calls c ON c.run_id = r.id WHERE r.agent_id = ?1
              GROUP BY r.id ORDER BY r.id DESC LIMIT 50",
             [agent],
@@ -947,6 +969,7 @@ impl Db {
                     "id": r.get::<_, i64>(0)?, "started_at": r.get::<_, i64>(1)?,
                     "ended_at": r.get::<_, Option<i64>>(2)?, "outcome": r.get::<_, Option<String>>(3)?,
                     "calls": r.get::<_, i64>(4)?, "cost": r.get::<_, f64>(5)?,
+                    "dream": r.get::<_, bool>(6)?,
                 }))
             },
         )
@@ -1125,6 +1148,23 @@ mod tests {
     }
 
     #[test]
+    fn dreams_are_marked() {
+        assert!(include_str!("dream.md").starts_with(DREAM));
+        let (db, root, ..) = db();
+        let run = |from: From, text: &str| {
+            db.post(from, Some(root), text, &[], &[], &[], None).unwrap();
+            let run = db.begin_run(root).unwrap();
+            db.deliver(root, false).unwrap();
+            db.end_run(run, "done").unwrap();
+            db.runs(root).unwrap()[0]["dream"] == true
+        };
+        assert!(!run(From::Human, "Time to dream: not really"));
+        assert!(run(From::Hub, include_str!("dream.md")));
+        // It is still unfinished, but not new.
+        assert!(!run(From::Human, "hi"));
+    }
+
+    #[test]
     fn webhooks_become_inboxes() {
         let path = std::env::temp_dir().join(format!("agent-hub-migration-{}.db", std::process::id()));
         std::fs::remove_file(&path).ok();
@@ -1184,7 +1224,7 @@ mod tests {
     #[test]
     fn there_is_always_a_default_model() {
         let (db, root, ..) = db();
-        let provider = Provider { id: 0, name: "p".into(), url: String::new(), key: "k".into(), enabled: true };
+        let provider = Provider { id: 0, name: "p".into(), url: String::new(), key: "k".into(), enabled: true, key_at: None };
         let p = db.save_provider(&provider).unwrap();
         let price = Price { input: 1.0, cache_read: 1.0, cache_write: 1.0, output: 1.0 };
         let model = |id, name: &str, enabled| Model {
@@ -1205,6 +1245,15 @@ mod tests {
         assert_eq!(db.models().unwrap().iter().map(|m| (&*m.name, m.is_default)).collect::<Vec<_>>(), [("c", true)]);
         db.save_provider(&Provider { id: p, name: "q".into(), key: String::new(), ..provider }).unwrap();
         assert_eq!(db.provider(p).unwrap().key, "k");
+
+        // Only another key is a new one.
+        db.exec("UPDATE providers SET key_at = 5", []).unwrap();
+        assert!(db.claim_key_notice(p).unwrap() && !db.claim_key_notice(p).unwrap());
+        for (key, new) in [("", false), ("k", false), ("k2", true)] {
+            db.save_provider(&Provider { key: key.into(), ..db.provider(p).unwrap() }).unwrap();
+            assert_eq!(db.provider(p).unwrap().key_at != Some(5), new);
+            assert_eq!(db.claim_key_notice(p).unwrap(), new);
+        }
         db.retry(root, now() + 300, 0).unwrap();
         db.delete_provider(p).unwrap();
         assert!(db.models().unwrap().is_empty());

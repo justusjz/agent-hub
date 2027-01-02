@@ -701,21 +701,22 @@ function editProvider(p) {
   const url = input({ value: p?.url || '', placeholder: 'https://api.anthropic.com' })
   const key = input({ type: 'password', autocomplete: 'new-password', required: !p, placeholder: p ? 'unchanged' : '' })
   const kind = select([['', 'API with a key'], [CLAUDE_CODE, 'Claude Code with your subscription']], p?.url === CLAUDE_CODE ? CLAUDE_CODE : '')
-  const forApi = [field('URL, without /v1/messages. Empty for Anthropic itself', url), field('API key', key)]
-  const note = el('p', { className: 'dim' }, 'Run "claude setup-token" on your computer, put the token into .env as CLAUDE_CODE_OAUTH_TOKEN, and start the hub again.')
+  const address = field('URL, without /v1/messages. Empty for Anthropic itself', url)
+  const keyName = el('span')
+  const note = el('p', { className: 'dim' }, 'Run "claude setup-token" on your computer and copy the token from there. It is valid for a year.')
   kind.onchange = () => {
     const code = kind.value === CLAUDE_CODE
-    for (const e of forApi) e.hidden = code
+    address.hidden = code
     note.hidden = !code
-    key.required = !p && !code
+    keyName.textContent = code ? 'Token' : 'API key'
     if (url.value === CLAUDE_CODE) url.value = ''
     name.placeholder = code ? 'Claude Code' : 'Anthropic'
   }
   kind.onchange()
-  // An existing provider keeps its kind, because an API needs a key.
+  // An existing provider keeps its kind, because the key would not fit.
   openForm(p ? 'Change ' + p.name : 'New provider', 'Anthropic, any endpoint that is compatible with its API, or Claude Code.',
-    [!p && field('Kind', kind), field('Name', name), ...forApi, note],
-    () => api('/providers', { id: p?.id || 0, name: name.value.trim(), url: kind.value || url.value.trim(), key: kind.value ? '' : key.value, enabled: p?.enabled ?? true }))
+    [!p && field('Kind', kind), field('Name', name), address, el('label', {}, keyName, key), note],
+    () => api('/providers', { id: p?.id || 0, name: name.value.trim(), url: kind.value || url.value.trim(), key: key.value, enabled: p?.enabled ?? true }))
 }
 
 function editModel(provider, m, known) {
@@ -769,9 +770,15 @@ function editVoice(voices, v) {
 }
 
 async function showModels() {
-  const { providers, models, usage, known, voice, voices, voice_cost, claude_code } = await api('/models')
+  const { providers, models, usage, known, voice, voices, voice_cost, token_seconds } = await api('/models')
   const change = (path, body) => () => act(() => api(path, body || {}))
   const remove = (path, name) => () => { if (confirm(`Delete ${name}?`)) act(() => api(path, {})) }
+  // A year after it was entered, because the token does not tell.
+  const expiry = p => {
+    const end = (p.key_at + token_seconds) * 1000, days = Math.floor((end - Date.now()) / 86400000)
+    return el('span', { className: days < 14 ? 'warn' : '', title: 'Estimated: one year after the token was entered here' },
+      days < 0 ? 'the token has probably expired' : `token valid until about ${new Date(end).toLocaleDateString()}`)
+  }
   const row = (p, m) => {
     const u = usage[m.id]
     return div('model' + (m.enabled && p.enabled ? '' : ' dim'),
@@ -796,7 +803,7 @@ async function showModels() {
     ...providers.map(p => el('section', { className: 'card' + (p.enabled ? '' : ' disabled') },
       div('title', el('h2', {}, p.name, ' ', !p.enabled && el('span', { className: 'chip off' }, 'disabled')), el('button', { className: 'quiet', onclick: () => editModel(p, null, known) }, 'Add model')),
       div('meta', el('span', {}, p.url === CLAUDE_CODE ? 'Claude Code with your subscription' : p.url || 'api.anthropic.com'),
-        p.url === CLAUDE_CODE && !claude_code && el('span', { className: 'warn' }, 'CLAUDE_CODE_OAUTH_TOKEN is missing in .env'), button('Change', () => editProvider(p)),
+        p.url === CLAUDE_CODE && expiry(p), button('Change', () => editProvider(p)),
         button(p.enabled ? 'Disable' : 'Enable', change('/providers', { ...p, enabled: !p.enabled })),
         button('Delete', remove(`/providers/${p.id}/delete`, `${p.name} and its models`))),
       ...models.filter(m => m.provider_id === p.id).map(m => row(p, m)))),
@@ -855,7 +862,7 @@ async function showAgent(id, agents) {
     d.voice_calls.length > 0 && section('Calls', null, table(['Started', 'With', 'Minutes', 'Cost', ''], d.voice_calls.map(c => el('tr', {}, cell(time(c.started_at)), cell(c.line || 'you'),
       cell((c.seconds / 60).toFixed(1)), cell(usd(c.cost)), cell(!c.ended_at ? button('Hang up', () => act(() => api(`/calls/${c.id}/end`, {}))) : !c.line && link('#c' + c.id, 'What was said')))))),
     section('Runs', null, d.runs.length ? table(['Started', 'Outcome', 'Calls', 'Cost'], d.runs.map(r => el('tr', {},
-      cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running')),
+      cell(link('#r' + r.id, time(r.started_at))), el('td', { className: r.outcome?.startsWith('failed') ? 'warn' : '' }, r.outcome || el('span', { className: 'state running' }, 'running'), r.dream && ' ', r.dream && el('span', { className: 'chip', title: 'The agent put its memory in order' }, 'dream')),
       cell(r.calls), cell(usd(r.cost))))) : el('p', { className: 'dim' }, 'It has not run yet.')),
     el('h2', { className: 'apart' }, 'Messages, newest first'), ...d.messages.map(m => message(m, names)),
   ]

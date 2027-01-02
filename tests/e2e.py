@@ -304,6 +304,8 @@ def main():
 
     # Claude Code
     provider = {"name": "code", "url": "claude-code", "key": "", "enabled": True}
+    check("Claude Code needs a token", [http(HUB + "/api/providers", {**provider, "key": k})[0] for k in ("", "sk-ant-api03-x")] == [400, 400])
+    provider["key"] = "subscription-\n  token"
     provider["id"] = http(HUB + "/api/providers", provider)[1]["id"]
     opus = {**model, "id": 0, "provider_id": provider["id"], "name": "coded", "api_name": "claude-opus-5-6", "input": 4, "output": 20, "effort": "medium", "context_limit": 150000}
     opus["id"] = http(HUB + "/api/models", opus)[1]["id"]
@@ -320,7 +322,9 @@ def main():
     wait("an agent runs in Claude Code", lambda: outcomes("coder") == ["done"] and told("coder is done") is None and "coder is done" in seen(), 60)
     out = outputs("coder")
     check("its tools work", all(t in out for t in ["one-42", "200001", "exit code 3", "not messages to you", "No such file"]), out[-2000:])
-    check("it cannot see the login", "subscription-token" not in out and not sh("grep", "-rl", "subscription-token", DATA, check=False))
+    check("it cannot see the login", "subscription-token" not in out and "subscription-token" not in json.dumps(models())
+          and not sh("grep", "-rl", "--exclude=hub.db*", "--exclude=backup.db*", "subscription-token", DATA, check=False))
+    check("the hub knows how old the token is", abs(next(p for p in models()["providers"] if p["name"] == "code")["key_at"] - time.time()) < 300)
     texts = [b["text"] for m in coded()[-1]["messages"] if m["role"] == "user" for b in m["content"] if b["type"] == "text"]
     check("new messages arrive between two steps", "an extra message" in json.dumps(coded()[1]["messages"]) and any("an extra message" in t for t in texts[1:]))
     check("usage is counted", models()["usage"][str(opus["id"])]["calls"] >= 4 and details("coder")["runs"][0]["cost"] > 0)
@@ -626,7 +630,11 @@ def main():
     wait("root is busy again", lambda: agents()["root"]["running"])
     time.sleep(1)
     sh("docker", "rm", "-f", worker)
+    check("a new token is no news", not told("expires around"))
+    age = "import sqlite3; d = sqlite3.connect('/d/hub.db', timeout=10); d.execute(\"UPDATE providers SET key_at = key_at - 355 * 86400 WHERE url = 'claude-code'\"); d.commit()"
+    sh("docker", "run", "--rm", "-v", f"{DATA}:/d", "agent-hub-agent", "python", "-c", age)
     sh(*COMPOSE, "restart", "-t", "2", "hub")
+    wait("the human is told before a token expires", lambda: told("The token of the model provider code expires around"))
     wait("calls end when the hub restarts", lambda: all(s["closed"] for s in live()) and any("because the hub restarted" in m["body"] for m in details("worker")["messages"]))
     wait("an interrupted run is repeated", lambda: told("survived the restart"))
     wait("also in Claude Code", lambda: outcomes("coder")[:2] == ["done", "interrupted: the hub restarted"])
@@ -655,8 +663,16 @@ def main():
     log = next(l for l in (http(f"{HUB}/api/runs/{r['id']}")[1]["log"] for r in details("root")["runs"]) if "printf 'fake" in l)
     check("thoughts are in the log", "thinking ===\na thought" in log)
     check("output cannot fake a title", "\n === 00:00:00 hub ===" in log and "\n=== 00:00:00" not in log)
+    # How many there are depends on which messages root got in the same run.
     time.sleep(3)
-    check("a dream does not lead to the next one", len(dreams()) <= 2, len(dreams()))
+    wait("root is idle", lambda: not agents()["root"]["running"])
+    before = len(dreams())
+    time.sleep(3)
+    check("a dream does not lead to the next one", len(dreams()) == before, len(dreams()))
+    runs = details("root")["runs"]
+    every = [details(name)["runs"] for name in agents()]
+    check("no agent has two runs at the same time", all(new["started_at"] >= (old["ended_at"] or 1e12) for l in every for new, old in zip(l, l[1:])))
+    check("dreams are marked", 0 < sum(r["dream"] for r in runs) <= before and not runs[-1]["dream"], str(runs[:8]))
     check("the logs of destroyed agents stay", len(http(f"{HUB}/api/runs/{old_run}")[1]["log"]) > 100)
 
     # Quiet: every agent takes notes before it forgets

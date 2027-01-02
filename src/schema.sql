@@ -3,7 +3,9 @@ CREATE TABLE IF NOT EXISTS providers (
   name TEXT NOT NULL UNIQUE,
   url TEXT NOT NULL,                            -- empty: Anthropic itself
   key TEXT NOT NULL,
-  enabled INTEGER NOT NULL
+  enabled INTEGER NOT NULL,
+  key_at INTEGER,                               -- when the key was entered, NULL: before this was recorded
+  key_notice INTEGER NOT NULL DEFAULT 0         -- 1: the human was told that it expires soon
 );
 
 CREATE TABLE IF NOT EXISTS models (
@@ -80,7 +82,8 @@ CREATE TABLE IF NOT EXISTS runs (               -- what happened in them is in t
   agent_id INTEGER NOT NULL REFERENCES agents(id),
   started_at INTEGER NOT NULL,
   ended_at INTEGER,
-  outcome TEXT
+  outcome TEXT,
+  dream INTEGER NOT NULL DEFAULT 0              -- 1: the agent was asked to dream in it
 );
 CREATE INDEX IF NOT EXISTS agent_runs ON runs(agent_id);
 

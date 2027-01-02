@@ -25,8 +25,6 @@ services:
       ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
       MODEL: ${MODEL:-}
       MODEL_PRICE: ${MODEL_PRICE:-}
-      # Optional: lets models run in Claude Code with a Claude subscription. Get it with: claude setup-token
-      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
       PUBLIC_URL: https://${HUB_DOMAIN:?}
       HUB_PASSWORD: ${PASSWORD:?}
       DATA_DIR: ${DATA_DIR:-/srv/agent-hub}
